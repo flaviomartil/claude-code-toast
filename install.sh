@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Installs claude-code-toast v2: runs the config and hook setup, then sends a test toast.
+# Works on WSL2 (toasts through the Windows host) and on macOS (native notifications).
 # Safe to re-run: it also upgrades hooks written by older versions.
+# Stays bash 3.2 compatible (macOS default shell): no GNU-only flags anywhere.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,19 +33,26 @@ pick_runtime() {
 
 RT="$(pick_runtime)" || exit 1
 
-if grep -qi microsoft /proc/version 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+IS_MAC=0
+IS_WSL=0
+if [ "$(uname -s)" = "Darwin" ]; then
+  IS_MAC=1
+elif grep -qi microsoft /proc/version 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
   IS_WSL=1
 else
-  IS_WSL=0
-  echo "  Warning: this does not look like WSL2. Toasts are shown through Windows interop, which only WSL provides."
+  echo "  Warning: this does not look like WSL2 or macOS. Toasts need a Windows host (WSL2 interop) or macOS."
 fi
 
-if ! command -v powershell.exe >/dev/null 2>&1 && [ ! -x "$WIN_POWERSHELL" ]; then
+if [ "$IS_MAC" -eq 0 ] && ! command -v powershell.exe >/dev/null 2>&1 && [ ! -x "$WIN_POWERSHELL" ]; then
   echo "  Error: powershell.exe not found. Run this inside WSL2 on Windows with Windows interop enabled."
   exit 1
 fi
 
-echo "  Runtime: $RT (WSL: $IS_WSL)"
+if [ "$IS_MAC" -eq 1 ] && ! command -v terminal-notifier >/dev/null 2>&1; then
+  echo "  Note: terminal-notifier not found; toasts use osascript (built into macOS, nothing to install)."
+fi
+
+echo "  Runtime: $RT (WSL: $IS_WSL, macOS: $IS_MAC)"
 "$RT" "$NOTIFY_SCRIPT" --init-config
 
 mkdir -p "$(dirname "$SETTINGS_FILE")"

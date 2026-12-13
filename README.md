@@ -1,8 +1,8 @@
 # claude-code-toast
 
-Toast notifications for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on WSL2.
+Toast notifications for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on WSL2 and macOS.
 
-Get a toast when Claude finishes a task or needs you: project name, how long the task took, and the start of Claude's last message. Permission prompts stay on screen until you click them. Sticky toasts also clear by themselves when you send a new prompt in that session or Claude finishes its turn, so a prompt you already answered does not stay up.
+Get a toast when Claude finishes a task or needs you: project name, how long the task took, and the start of Claude's last message. On WSL2, permission prompts stay on screen until you click them, and sticky toasts clear by themselves when you send a new prompt in that session or Claude finishes its turn, so a prompt you already answered does not stay up. On macOS the toast goes through the native notification center — see [macOS](#macos).
 
 ![preview](assets/preview.png)
 
@@ -21,6 +21,7 @@ Get a toast when Claude finishes a task or needs you: project name, how long the
 - **Themes** — `claude`, `github`, `minimal`, `midnight` and `light`, with per-colour overrides.
 - **Filters** — choose which notification types are ignored or sticky, which events are enabled, and which projects are skipped.
 - **Runs on Bun or Node** — the hook works with either runtime (Node 18 or newer).
+- **macOS support** — native notifications through `osascript` (built in) or [terminal-notifier](https://github.com/julienXX/terminal-notifier) when it is installed (PATH or Homebrew). No compiler, no daemon, no PowerShell.
 
 ## Events
 
@@ -33,9 +34,28 @@ Get a toast when Claude finishes a task or needs you: project name, how long the
 
 ## Requirements
 
-- **WSL2** on Windows 10 or 11, with Windows interop enabled (the default)
+On **WSL2** (Windows 10 or 11, with Windows interop enabled — the default):
+
 - **Windows PowerShell 5.1** (`powershell.exe`, included with Windows)
 - **[Bun](https://bun.sh)** or **Node.js 18 or newer**. The installer prefers Bun when both are present.
+
+On **macOS**:
+
+- **macOS 11 (Big Sur) or newer with [Bun](https://bun.sh)**, or **macOS 10.15 (Catalina) or newer with Node.js 18 or newer** — the minimums of the runtimes themselves; `osascript` notifications are available on all of these
+- Optional: [terminal-notifier](https://github.com/julienXX/terminal-notifier) (`brew install terminal-notifier`) for its own app identity in Notification Center
+
+## macOS
+
+On macOS the toast is shown by the system notification center. The hook side — config, sessions, timers, filters, markdown cleanup — is the same code as on WSL2; only the renderer changes:
+
+- **Renderer** — `terminal-notifier` is used when it is found; otherwise `osascript -e 'display notification ...'`, which is built into macOS. Each toast is one short-lived process: there is no PowerShell, no compiled helper, no queue and no resident daemon. `osascript` toasts appear as "Script Editor" in Notification Center; `terminal-notifier` shows its own name.
+- **PATH of GUI apps** — Claude Code started from the Dock, Finder or an editor such as VS Code often runs without `/opt/homebrew/bin` (or `/usr/local/bin`) in PATH. `terminal-notifier` is therefore looked up in PATH first and then in those two Homebrew directories, and run by its absolute path. Other tools you call from your own hooks may still need PATH set.
+- **Sound** — the built-in `Glass` sound plays when `sound.enabled` is true (as far as System Settings allow). `sound.file` (a custom `.wav`) is Windows-only and ignored.
+- **Windows-only options** — `duration`, stickiness, `position`, `monitor`, `theme`, `themeOverrides`, `opacity`, `maxVisible`, `backdrop`, `clickAction`, `focusProcesses`, everything under `daemon.*` and `sound.file` are ignored. Banner vs. alert style, time on screen and sounds are decided by System Settings → Notifications and by Focus. The style is set per app ("Script Editor" or "terminal-notifier"), not per toast: choosing **Alerts** so that permission prompts stay until you act on them makes every toast from that app stay — `DONE` toasts included.
+- **Windows-only commands** — `--stop` and `--purge-windows` print a message and exit 0 (no daemon, no Windows side), and `--status` reports which renderer is active instead of resolving the Windows runtime.
+- **No auto-clear** — notifications are not grouped per session and an answered permission prompt is not removed; macOS keeps them in Notification Center until you close them.
+
+Install and uninstall work exactly like on WSL2 (`./install.sh`, `./uninstall.sh`). The installer detects macOS, skips the PowerShell check and tells you when the built-in `osascript` renderer will be used.
 
 ## Install
 
@@ -73,7 +93,7 @@ cd claude-code-toast
 ./uninstall.sh
 ```
 
-This removes the hooks (a backup is kept at `settings.json.ccnotify.bak`), stops the daemon, and removes the files the tool created: `%LOCALAPPDATA%\claude-code-toast` on the Windows side (through `node src/notify.js --purge-windows`), and `runtime.json`, `sessions/` and the debug logs in `~/.claude/ccnotify`. Your config stays at `~/.claude/ccnotify/config.json`.
+This removes the hooks (a backup is kept at `settings.json.ccnotify.bak`), stops the daemon, and removes the files the tool created: `%LOCALAPPDATA%\claude-code-toast` on the Windows side (through `node src/notify.js --purge-windows`), and `runtime.json`, `sessions/` and the debug logs in `~/.claude/ccnotify`. Your config stays at `~/.claude/ccnotify/config.json`. On macOS there is no daemon and no Windows side, so `--stop` and `--purge-windows` are no-ops there.
 
 If `settings.json` is not valid JSON, the uninstaller still asks the daemon to stop, then exits with an error and removes nothing. Fix the file and run it again.
 
@@ -127,6 +147,8 @@ If the file is not valid JSON, the defaults are used, the file is left untouched
 | `sound.file` | string or null | `null` | Path to a `.wav` file to play instead. WSL paths such as `/home/you/ding.wav` are converted automatically. |
 | `debug` | boolean | `false` | Write each decision and error to `~/.claude/ccnotify/debug.log`. `CCNOTIFY_DEBUG=1` does the same. Config parse errors are always logged there. |
 
+On macOS only the message-related options apply (`duration` is ignored too — banner/alert behaviour is system-controlled): `minElapsed`, `maxBodyChars`, `events.*`, `notificationTypes.*`, `ignoreProjects`, `sound.enabled` and `debug`. Everything that controls the toast window or the daemon (`position`, `monitor`, `theme`, `themeOverrides`, `opacity`, `backdrop`, `maxVisible`, `clickAction`, `focusProcesses`, `daemon.*`, `sound.file`) is Windows-only; see [macOS](#macos).
+
 ## Themes
 
 | Theme | Accent | Style |
@@ -148,9 +170,11 @@ If the file is not valid JSON, the defaults are used, the file is left untouched
 | `node src/notify.js --init-config` | Creates the default config if it is missing. |
 | `node src/notify.js --purge-windows` | Stops the daemon and removes `%LOCALAPPDATA%\claude-code-toast` (queue, compiled DLLs, error log). Used by `uninstall.sh`. It only removes a directory named exactly `claude-code-toast` directly inside `%LOCALAPPDATA%`. |
 
-Replace `node` with `bun` if you use Bun.
+Replace `node` with `bun` if you use Bun. `--stop` and `--purge-windows` only do something on WSL2/Windows; on macOS they print a message and exit 0.
 
 ## How it works
+
+On WSL2:
 
 ```
 Claude Code hook (Stop, Notification, ...)
@@ -176,6 +200,8 @@ ToastHost.cs  (WinForms + GDI+)  ── resident daemon polls the queue every 15
 
 The daemon writes a heartbeat file every few seconds. A hook that finds a fresh heartbeat drops its payload and waits briefly for the daemon to pick it up. If the heartbeat is stale, or the payload is still there after about 1.5 seconds, the hook starts the daemon. Only one daemon runs at a time: an extra copy waits up to 3 seconds for the named mutex (so it can take over from a daemon that is just exiting) and otherwise exits without leaving its `starting` marker behind. While a daemon is compiling its window code, its heartbeat says `starting`, and hooks queue their toasts for it instead of starting a second daemon.
 
+On macOS the pipeline shrinks to: hook → `src/notify.js` (same decisions) → `terminal-notifier` or `osascript 'display notification ...'` → Notification Center. No `%LOCALAPPDATA%` queue, no heartbeat, no daemon, no PowerShell.
+
 ## Troubleshooting
 
 - **No toast appears.** Run `node src/notify.js --status`. It shows the resolved Windows paths and whether the daemon is alive. Then run `--test`. If it fails, look in `%LOCALAPPDATA%\claude-code-toast\error.log`, which holds errors from the Windows side.
@@ -187,6 +213,8 @@ The daemon writes a heartbeat file every few seconds. A hook that finds a fresh 
 - **The daemon is gone.** It exits after `daemon.idleMinutes` without toasts, and it can stop when the WSL terminal that started it closes. The next hook starts it again automatically. Use `--status` to check.
 - **Windows 10 without Segoe UI Variable.** The toast uses Segoe UI instead. Nothing needs to be done.
 - **Old hooks still firing.** Run `./install.sh` again. It replaces hooks from older versions.
+- **No toast on macOS.** Run `node src/notify.js --status` to see which renderer is active, then `node src/notify.js --test`. The very first notification needs your approval: check System Settings → Notifications (the app is "Script Editor" for the `osascript` renderer, "terminal-notifier" otherwise) and make sure a Focus mode is not suppressing alerts.
+- **A macOS toast disappears too fast or stays too long.** That is the banner vs. alert style in System Settings → Notifications; claude-code-toast cannot set a duration on macOS.
 
 ## Files
 
@@ -195,7 +223,7 @@ The daemon writes a heartbeat file every few seconds. A hook that finds a fresh 
 - `src/toast.ps1` — bootstrap that compiles and runs `ToastHost.cs`
 - `scripts/hooks.mjs` — adds and removes the hooks in `settings.json`
 - `install.sh`, `uninstall.sh` — installer and uninstaller
-- `test/` — unit tests for `notify.js`, `hooks.mjs` and `uninstall.sh`
+- `test/` — unit tests for `notify.js` (including the macOS paths), `hooks.mjs` and `uninstall.sh`
 
 Created at run time:
 
