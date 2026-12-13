@@ -21,7 +21,7 @@ Get a toast when Claude finishes a task or needs you: project name, how long the
 - **Themes** — `claude`, `github`, `minimal`, `midnight` and `light`, with per-colour overrides.
 - **Filters** — choose which notification types are ignored or sticky, which events are enabled, and which projects are skipped.
 - **Runs on Bun or Node** — the hook works with either runtime (Node 18 or newer).
-- **macOS support** — native notifications through `osascript` (built in) or [terminal-notifier](https://github.com/julienXX/terminal-notifier) when it is on PATH. No compiler, no daemon, no PowerShell.
+- **macOS support** — native notifications through `osascript` (built in) or [terminal-notifier](https://github.com/julienXX/terminal-notifier) when it is installed (PATH or Homebrew). No compiler, no daemon, no PowerShell.
 
 ## Events
 
@@ -41,17 +41,17 @@ On **WSL2** (Windows 10 or 11, with Windows interop enabled — the default):
 
 On **macOS**:
 
-- macOS 10.9 or newer (the `osascript` notification API)
-- **[Bun](https://bun.sh)** or **Node.js 18 or newer**
+- **macOS 11 (Big Sur) or newer with [Bun](https://bun.sh)**, or **macOS 10.15 (Catalina) or newer with Node.js 18 or newer** — the minimums of the runtimes themselves; `osascript` notifications are available on all of these
 - Optional: [terminal-notifier](https://github.com/julienXX/terminal-notifier) (`brew install terminal-notifier`) for its own app identity in Notification Center
 
 ## macOS
 
 On macOS the toast is shown by the system notification center. The hook side — config, sessions, timers, filters, markdown cleanup — is the same code as on WSL2; only the renderer changes:
 
-- **Renderer** — `terminal-notifier` is used when it is on PATH; otherwise `osascript -e 'display notification ...'`, which is built into macOS. Each toast is one short-lived process: there is no PowerShell, no compiled helper, no queue and no resident daemon. `osascript` toasts appear as "Script Editor" in Notification Center; `terminal-notifier` shows its own name.
+- **Renderer** — `terminal-notifier` is used when it is found; otherwise `osascript -e 'display notification ...'`, which is built into macOS. Each toast is one short-lived process: there is no PowerShell, no compiled helper, no queue and no resident daemon. `osascript` toasts appear as "Script Editor" in Notification Center; `terminal-notifier` shows its own name.
+- **PATH of GUI apps** — Claude Code started from the Dock, Finder or an editor such as VS Code often runs without `/opt/homebrew/bin` (or `/usr/local/bin`) in PATH. `terminal-notifier` is therefore looked up in PATH first and then in those two Homebrew directories, and run by its absolute path. Other tools you call from your own hooks may still need PATH set.
 - **Sound** — the built-in `Glass` sound plays when `sound.enabled` is true (as far as System Settings allow). `sound.file` (a custom `.wav`) is Windows-only and ignored.
-- **Windows-only options** — `duration`, stickiness, `position`, `monitor`, `theme`, `themeOverrides`, `opacity`, `maxVisible`, `backdrop`, `clickAction`, `focusProcesses`, everything under `daemon.*` and `sound.file` are ignored. Banner vs. alert style, time on screen and sounds are decided by System Settings → Notifications and by Focus. To make permission prompts stay until you act on them, set the app's notification style to **Alerts**.
+- **Windows-only options** — `duration`, stickiness, `position`, `monitor`, `theme`, `themeOverrides`, `opacity`, `maxVisible`, `backdrop`, `clickAction`, `focusProcesses`, everything under `daemon.*` and `sound.file` are ignored. Banner vs. alert style, time on screen and sounds are decided by System Settings → Notifications and by Focus. The style is set per app ("Script Editor" or "terminal-notifier"), not per toast: choosing **Alerts** so that permission prompts stay until you act on them makes every toast from that app stay — `DONE` toasts included.
 - **Windows-only commands** — `--stop` and `--purge-windows` print a message and exit 0 (no daemon, no Windows side), and `--status` reports which renderer is active instead of resolving the Windows runtime.
 - **No auto-clear** — notifications are not grouped per session and an answered permission prompt is not removed; macOS keeps them in Notification Center until you close them.
 

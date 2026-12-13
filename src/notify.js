@@ -202,8 +202,9 @@ function withDefaults(cfg) {
 }
 
 // Reads the config. A missing file is created with defaults (unless createIfMissing is false).
-// A file that fails to parse is never overwritten: defaults are used and the error is reported.
-export function readConfig(file = CONFIG_FILE, { createIfMissing = true } = {}) {
+// A file that fails to parse is never overwritten: defaults are used and the error is reported (and logged to
+// `debugFile`, the debug log by default).
+export function readConfig(file = CONFIG_FILE, { createIfMissing = true, debugFile = DEBUG_LOG } = {}) {
   if (!fs.existsSync(file)) {
     let created = false;
     if (createIfMissing) {
@@ -221,7 +222,7 @@ export function readConfig(file = CONFIG_FILE, { createIfMissing = true } = {}) 
     if (!isPlainObject(parsed)) throw new Error("top-level value must be a JSON object");
   } catch (err) {
     const error = err.message;
-    debugLog(`config not loaded from ${file}: ${error}`, true);
+    debugLog(`config not loaded from ${file}: ${error}`, true, debugFile);
     return { config: withDefaults({}), error, warnings: [], created: false, missing: false };
   }
   const { config, warnings } = normalizeConfig(parsed);
@@ -470,8 +471,11 @@ export function windowsSoundPath(file) {
   }
 }
 
-export function buildPayload(toast, rawCfg, project, sessionId) {
+// `platform` defaults to the detected one. sound.file is Windows-only: on macOS it is ignored (null) and wslpath is
+// never run; everywhere else it is converted exactly as before.
+export function buildPayload(toast, rawCfg, project, sessionId, { platform = detectPlatform() } = {}) {
   const cfg = withDefaults(rawCfg);
+  const soundFile = platform === "macos" ? null : windowsSoundPath(cfg.sound.file);
   const sticky = Boolean(toast.sticky);
   return {
     kind: toast.kind,
@@ -492,7 +496,7 @@ export function buildPayload(toast, rawCfg, project, sessionId) {
     clickAction: cfg.clickAction,
     focusProcesses: cfg.focusProcesses,
     focusHint: project,
-    sound: { enabled: Boolean(cfg.sound.enabled), file: windowsSoundPath(cfg.sound.file) },
+    sound: { enabled: Boolean(cfg.sound.enabled), file: soundFile },
     sessionId: sanitizeSessionId(sessionId),
     createdAt: Date.now(),
   };
@@ -524,29 +528,52 @@ export function detectPlatform({ platform = process.platform, env = process.env,
   return platform;
 }
 
-// True only where toasts are delivered through PowerShell and toast.ps1. macOS and plain Linux render natively or
-// not at all, and the Windows-only CLI flags degrade to no-ops there.
+// True only where toasts are delivered through PowerShell and toast.ps1. macOS renders natively and plain Linux has
+// no renderer at all.
 export function isWindowsHost(platform = detectPlatform()) {
   return platform === "windows" || platform === "wsl";
+}
+
+// The one platform check shared by the CLI flags (--test, --status, --stop, --purge-windows): macOS takes its native
+// branch; every other platform (Windows, WSL2 and plain Linux) keeps the original PowerShell code path unchanged.
+function isMacOs(platform = detectPlatform()) {
+  return platform === "macos";
 }
 
 // ---------------------------------------------------------------- macOS renderer
 
 // macOS shows toasts through the system notification center. osascript 'display notification' is the default (no
-// install needed); terminal-notifier (brew install terminal-notifier) is preferred when it is on PATH. There is no
-// daemon and no queue: each toast is one short-lived process. Duration, position, monitor, stickiness and click
-// actions are decided by the system notification settings, not by this tool.
+// install needed); terminal-notifier (brew install terminal-notifier) is preferred when it is found on PATH or in the
+// Homebrew bin directories. There is no daemon and no queue: each toast is one short-lived process. Duration,
+// position, monitor, stickiness and click actions are decided by the system notification settings, not by this tool.
 
 const MACOS_SOUND_NAME = "Glass";
 
-// Escapes a value for the inside of a double-quoted AppleScript string literal: backslash and quote are escaped
-// (backslash first), and control characters (newlines and tabs included) become spaces. The message text can never
-// break out of the literal, and osascript always receives the script as a single -e argument. No shell is involved.
+// Homebrew's bin directories (Apple silicon, then Intel). Apps started from the Dock or Finder (VS Code, for example)
+// often have neither in PATH, so terminal-notifier is also looked up there.
+export const MACOS_FALLBACK_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+// Control characters (NUL, newlines and tabs included) become spaces. Exec arguments cannot carry NUL at all, and
+// a line break has no place in a one-line notification.
+function stripControlChars(value) {
+  return String(value ?? "").replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
+// Escapes a value for the inside of a double-quoted AppleScript string literal: control characters become spaces,
+// then backslash and quote are escaped (backslash first). The message text can never break out of the literal, and
+// osascript always receives the script as a single -e argument. No shell is involved.
 export function appleScriptLiteral(value) {
-  return String(value ?? "")
-    .replace(/[\x00-\x1f\x7f]/g, " ")
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"');
+  return stripControlChars(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+// Makes a value safe as the argument of a terminal-notifier option: control characters become spaces, and a value
+// that starts with '-', '\', '(', '{', '<', '[' or '"' (leading whitespace ignored, so a sanitized control character
+// does not hide it) gets a leading backslash, so it is never read as an option or as a quoted, list or dictionary
+// literal. terminal-notifier's README documents the backslash escape for a message that starts with '-' or '['; the
+// other characters are covered defensively.
+export function terminalNotifierValue(value) {
+  const text = stripControlChars(value);
+  return /^\s*[-\\({<["]/.test(text) ? `\\${text}` : text;
 }
 
 // The subtitle line carries the event label and the elapsed time, for example "DONE · 1m 02s".
@@ -555,16 +582,24 @@ function macOsSubtitle(payload) {
 }
 
 // Builds the [file, args] pair that shows one toast; the payload is passed as exec arguments only, never through a
-// shell. `notifier` forces the renderer (used by the tests); null picks terminal-notifier when it is on PATH.
+// shell, and never contains NUL or other control characters. `notifier` forces the renderer: false is osascript,
+// true is terminal-notifier by name, a string is the absolute path of terminal-notifier, and null looks it up.
 export function macOsNotifyCommand(payload, { notifier = null } = {}) {
-  const useTerminalNotifier = notifier === null ? commandExistsSync("terminal-notifier") : Boolean(notifier);
-  const title = String(payload.title || "Claude");
-  const subtitle = macOsSubtitle(payload);
-  const body = String(payload.body || "Finished");
-  if (useTerminalNotifier) {
-    const args = ["-title", title, "-subtitle", subtitle, "-message", body];
+  const found = notifier === null ? resolveCommandSync("terminal-notifier") : notifier;
+  const title = stripControlChars(payload.title || "Claude");
+  const subtitle = stripControlChars(macOsSubtitle(payload));
+  const body = stripControlChars(payload.body || "Finished");
+  if (found) {
+    const args = [
+      "-title",
+      terminalNotifierValue(title),
+      "-subtitle",
+      terminalNotifierValue(subtitle),
+      "-message",
+      terminalNotifierValue(body),
+    ];
     if (payload.sound && payload.sound.enabled) args.push("-sound", MACOS_SOUND_NAME);
-    return { file: "terminal-notifier", args };
+    return { file: typeof found === "string" ? found : "terminal-notifier", args };
   }
   // A complete double-quoted AppleScript literal: the escaped content inside its delimiters.
   const quoted = (value) => `"${appleScriptLiteral(value)}"`;
@@ -573,45 +608,77 @@ export function macOsNotifyCommand(payload, { notifier = null } = {}) {
   return { file: "osascript", args: ["-e", script] };
 }
 
-// True when a bare command name resolves to an executable on PATH. Injected in the tests; --status also uses it to
-// name the renderer that is active.
-export function commandExistsSync(name, env = process.env) {
-  if (name.includes("/")) {
-    try {
-      fs.accessSync(name, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
+function isExecutable(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
   }
-  for (const dir of String((env && env.PATH) || "").split(path.delimiter)) {
-    if (!dir) continue;
-    try {
-      fs.accessSync(path.join(dir, name), fs.constants.X_OK);
-      return true;
-    } catch {}
+}
+
+// A regular file (symlinks followed) with the execute permission; directories do not count.
+function isExecutableFile(file) {
+  try {
+    return fs.statSync(file).isFile() && isExecutable(file);
+  } catch {
+    return false;
   }
-  return false;
+}
+
+// The absolute path a command name resolves to, or null. A bare name is looked up in PATH first, then in
+// `fallbackDirs` (the Homebrew bin directories by default, which GUI-started apps often lack in PATH). Entries that
+// are not absolute paths ('.', 'bin', an empty entry) are skipped, so the current directory is never searched, and
+// only executable regular files are accepted.
+export function resolveCommandSync(name, env = process.env, fallbackDirs = MACOS_FALLBACK_BIN_DIRS) {
+  if (name.includes("/")) return isExecutableFile(name) ? name : null;
+  const dirs = String((env && env.PATH) || "").split(path.delimiter);
+  for (const dir of [...dirs, ...(fallbackDirs || [])]) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const file = path.join(dir, name);
+    if (isExecutableFile(file)) return file;
+  }
+  return null;
+}
+
+// True when a command name resolves to an executable (see resolveCommandSync). Injected in the tests; --status also
+// uses it to name the renderer that is active.
+export function commandExistsSync(name, env = process.env, fallbackDirs = MACOS_FALLBACK_BIN_DIRS) {
+  return resolveCommandSync(name, env, fallbackDirs) !== null;
 }
 
 // Shows one toast and returns the renderer used ("terminal-notifier" or "osascript"). `exec` has the signature of
-// execFileSync and `commandExists` replaces the PATH lookup; both are injected by the tests. A failed render throws.
-export function macOsNotify(payload, { exec = execFileSync, commandExists = commandExistsSync } = {}) {
-  const { file, args } = macOsNotifyCommand(payload, { notifier: commandExists("terminal-notifier") });
-  exec(file, args, { timeout: 8000, stdio: ["ignore", "ignore", "pipe"] });
-  return file;
+// execFileSync. terminal-notifier is located with `resolveCommand` and run by its absolute path; a `commandExists`
+// (name -> boolean) injected instead runs it by name. Both are injected by the tests. When terminal-notifier fails,
+// the toast is retried once with osascript and "osascript" is returned; when osascript fails (as the only renderer or
+// as the fallback), its error is thrown.
+export function macOsNotify(payload, { exec = execFileSync, commandExists = null, resolveCommand = resolveCommandSync } = {}) {
+  const notifier = commandExists ? Boolean(commandExists("terminal-notifier")) : resolveCommand("terminal-notifier") || false;
+  const execOpts = { timeout: 8000, stdio: ["ignore", "ignore", "pipe"] };
+  const run = (forced) => {
+    const { file, args } = macOsNotifyCommand(payload, { notifier: forced });
+    exec(file, args, execOpts);
+  };
+  if (!notifier) {
+    run(false);
+    return "osascript";
+  }
+  try {
+    run(notifier);
+    return "terminal-notifier";
+  } catch {
+    run(false);
+    return "osascript";
+  }
 }
 
 // ---------------------------------------------------------------- WSL / runtime
 
-export function isWsl() {
-  if (IS_WIN) return false;
-  if (process.env.WSL_DISTRO_NAME) return true;
-  try {
-    return /microsoft/i.test(fs.readFileSync("/proc/version", "utf8"));
-  } catch {
-    return false;
-  }
+// Linux under WSL2, as decided by detectPlatform (false on Windows itself and on macOS). Unlike detectPlatform,
+// WSL_DISTRO_NAME counts whenever it is set to a non-empty value, whitespace included, as it always did here.
+export function isWsl({ platform = process.platform, env = process.env, readProcVersion: probe = readProcVersion } = {}) {
+  const effectiveEnv = env && env.WSL_DISTRO_NAME ? { ...env, WSL_DISTRO_NAME: "set" } : env || {};
+  return detectPlatform({ platform, env: effectiveEnv, readProcVersion: probe }) === "wsl";
 }
 
 function wslPath(flag, value) {
@@ -869,11 +936,13 @@ export async function deliver(payload, rawCfg, rt, { spawn: spawnFn = spawnPower
 // Hands one toast to the platform renderer and returns how it was delivered ("terminal-notifier", "osascript",
 // "daemon", "daemon-starting", "daemon-spawned" or "oneshot"). On macOS the native notifier runs directly — no
 // runtime paths, no queue, no daemon. On a Windows host the runtime is resolved and the toast goes through the
-// PowerShell queue as before. opts ({ platform, exec, commandExists, spawn, consumeWaitMs, runtime }) is injectable.
+// PowerShell queue as before. opts ({ platform, exec, commandExists, resolveCommand, spawn, consumeWaitMs, runtime })
+// is injectable. handleHook passes its own opts through, so they may also carry sessionsDir, which only handleHook
+// reads (for the session start files) and is ignored here.
 export async function deliverToast(toast, rawCfg, project, sessionId, opts = {}) {
   const platform = opts.platform ?? detectPlatform();
-  const payload = buildPayload(toast, rawCfg, project, sessionId);
-  if (platform === "macos") return macOsNotify(payload, opts);
+  const payload = buildPayload(toast, rawCfg, project, sessionId, { platform });
+  if (isMacOs(platform)) return macOsNotify(payload, opts);
   const rt = opts.runtime ?? resolveRuntime();
   return deliver(payload, rawCfg, rt, opts);
 }
@@ -904,7 +973,11 @@ export function dismissSession(sessionId, rawCfg, { runtime = cachedRuntime } = 
   }
 }
 
+// opts is passed on to deliverToast (see there); opts.sessionsDir replaces SESSIONS_DIR for the session start files.
 export async function handleHook(input, rawCfg = {}, opts = {}) {
+  const sessionsDir = opts.sessionsDir ?? SESSIONS_DIR;
+  // macOS has no daemon and no queue, so there are no sticky toasts to dismiss and no Windows runtime is read.
+  const dismissable = !isMacOs(opts.platform ?? detectPlatform());
   const cfg = withDefaults(rawCfg);
   const event = input.hook_event_name;
   const cwd = typeof input.cwd === "string" ? input.cwd : "";
@@ -912,17 +985,17 @@ export async function handleHook(input, rawCfg = {}, opts = {}) {
   const debug = debugEnabled(cfg);
   if (isIgnoredProject(cwd, project, cfg.ignoreProjects)) return "ignored";
   if (event === "UserPromptSubmit") {
-    saveSessionStart(input.session_id);
+    saveSessionStart(input.session_id, sessionsDir);
     // A new prompt means the permission prompts of this session have been dealt with.
-    dismissSession(input.session_id, cfg);
+    if (dismissable) dismissSession(input.session_id, cfg);
     return "session-start";
   }
   if (event !== "Stop" && event !== "SubagentStop" && event !== "Notification") return "skipped";
   // The turn is over. This runs before the Stop toast is decided, so it also happens when that toast is filtered out,
   // and the dismiss is queued before the toast so the daemon handles it first.
-  if (event === "Stop") dismissSession(input.session_id, cfg);
+  if (event === "Stop" && dismissable) dismissSession(input.session_id, cfg);
 
-  const elapsedSecs = event === "Stop" ? elapsedFor(input.session_id) : null;
+  const elapsedSecs = event === "Stop" ? elapsedFor(input.session_id, sessionsDir) : null;
   const needsTranscript =
     (event === "Stop" || event === "SubagentStop") &&
     !nonEmptyString(input.last_assistant_message) &&
@@ -974,11 +1047,11 @@ async function runTest(which) {
   }
   const kinds = which === "all" ? ["done", "permission", "input"] : [which];
   const { config } = readConfig(CONFIG_FILE, { createIfMissing: true });
-  if (detectPlatform() === "macos") {
+  if (isMacOs()) {
     console.log("Sending test toast(s) through macOS notifications");
     for (let i = 0; i < kinds.length; i += 1) {
       const kind = kinds[i];
-      const mode = await deliverToast(SAMPLE_TOASTS[kind], config, "test-project", "test");
+      const mode = await deliverToast(SAMPLE_TOASTS[kind], config, "test-project", "test", { platform: "macos" });
       console.log(`  ${kind}: handed off (${mode})`);
       if (i < kinds.length - 1) await sleep(300);
     }
@@ -1001,7 +1074,7 @@ function runStatus() {
   if (error) console.log(`config error: ${error} (defaults in use, file left untouched)`);
   for (const warning of warnings) console.log(`config warning: ${warning}`);
   console.log(`debug log: ${DEBUG_LOG}`);
-  if (detectPlatform() === "macos") {
+  if (isMacOs()) {
     const renderer = commandExistsSync("terminal-notifier") ? "terminal-notifier" : "osascript";
     console.log(`renderer:  macOS notifications via ${renderer} (no daemon; duration, position and stickiness follow System Settings)`);
     return 0;
@@ -1024,7 +1097,7 @@ function runStatus() {
 }
 
 function runStop() {
-  if (detectPlatform() === "macos") {
+  if (isMacOs()) {
     console.log("claude-code-toast: no daemon on macOS, nothing to stop");
     return 0;
   }
@@ -1062,8 +1135,8 @@ export function isPurgeableRoot(rt) {
 // Removes %LOCALAPPDATA%\claude-code-toast (queue, compiled DLLs, logs). Stops a running daemon first and gives it a
 // few seconds to exit so its files are no longer in use.
 async function runPurgeWindows() {
-  if (!isWindowsHost()) {
-    console.log("claude-code-toast: no Windows side on this platform, nothing to remove");
+  if (isMacOs()) {
+    console.log("claude-code-toast: no Windows side on macOS, nothing to remove");
     return 0;
   }
   let rt;

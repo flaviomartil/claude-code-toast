@@ -170,19 +170,23 @@ describe("config file handling", () => {
   });
 
   test("an invalid file is reported, defaults are used, and the file is left alone", () => {
-    const file = path.join(tmpDir("cfg-broken"), "config.json");
+    const dir = tmpDir("cfg-broken");
+    const file = path.join(dir, "config.json");
     const broken = '{ "duration": 9, ';
     fs.writeFileSync(file, broken);
-    const { config, error } = N.readConfig(file);
+    // The parse error is logged next to the file, not into the debug log under the (possibly real) HOME.
+    const { config, error } = N.readConfig(file, { debugFile: path.join(dir, "debug.log") });
     assert.ok(error);
+    assert.match(fs.readFileSync(path.join(dir, "debug.log"), "utf8"), /config not loaded from/);
     assert.deepEqual(config, N.DEFAULT_CONFIG);
     assert.equal(fs.readFileSync(file, "utf8"), broken);
   });
 
   test("a top-level array is treated as invalid", () => {
-    const file = path.join(tmpDir("cfg-array"), "config.json");
+    const dir = tmpDir("cfg-array");
+    const file = path.join(dir, "config.json");
     fs.writeFileSync(file, "[1,2]");
-    assert.ok(N.readConfig(file).error);
+    assert.ok(N.readConfig(file, { debugFile: path.join(dir, "debug.log") }).error);
     assert.equal(fs.readFileSync(file, "utf8"), "[1,2]");
   });
 
