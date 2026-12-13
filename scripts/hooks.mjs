@@ -23,11 +23,27 @@ export function hookCommand(runtimeBin, notifyScript) {
   return `${shQuote(runtimeBin)} ${shQuote(notifyScript)}`;
 }
 
-// True for hooks written by this project, including ones from older versions at other paths.
-export function isOurs(command, notifyScript) {
+// 1.x wrote `<bun> <clone>/src/notify.js` unquoted; 2.x writes `'<runtime>' '<clone>/src/notify.js'`.
+const V1_COMMAND = /^(\/\S*\/(?:bun|node))\s+(\/\S*\/src\/notify\.js)$/;
+const V2_COMMAND = /^'(\/[^']*\/(?:bun|node))'\s+'(\/[^']*\/src\/notify\.js)'$/;
+
+// True for hooks written by this project, including ones from older versions at other paths:
+//   1. the command contains the current notify.js path, or
+//   2. it contains "claude-code-toast" and "notify.js" (or notify.mjs), or
+//   3. it is exactly the 1.x or 2.x command shape (a bun or node binary followed by <dir>/src/notify.js, nothing
+//      else) and <dir>/src/toast.ps1 exists next to that notify.js, which marks a clone of this project.
+// Anything else, such as a third-party src/notify.js without toast.ps1 next to it, is left alone.
+export function isOurs(command, notifyScript, { exists = fs.existsSync } = {}) {
   if (typeof command !== "string") return false;
   if (notifyScript && (command.includes(notifyScript) || command.includes(shQuote(notifyScript)))) return true;
-  return command.includes("claude-code-toast") && /notify\.m?js/.test(command);
+  if (command.includes("claude-code-toast") && /notify\.m?js/.test(command)) return true;
+  const m = command.trim().match(V1_COMMAND) || command.trim().match(V2_COMMAND);
+  if (!m) return false;
+  try {
+    return exists(path.join(path.dirname(m[2]), "toast.ps1"));
+  } catch {
+    return false;
+  }
 }
 
 function assertHooksShape(settings) {
@@ -95,11 +111,44 @@ function readSettings(file) {
   return { exists: true, settings: parsed };
 }
 
-function writeSettings(file, settings) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.ccnotify-${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`);
-  fs.renameSync(tmp, file);
+// Writes atomically next to the real file: a symlinked settings.json (dotfiles) stays a symlink and its target is
+// updated, and the permissions of an existing file are kept.
+export function writeSettings(file, settings) {
+  let target = file;
+  try {
+    target = fs.realpathSync(file);
+  } catch {
+    // Missing file, or a dangling symlink: write where the link points, or create the file.
+    try {
+      const link = fs.readlinkSync(file);
+      target = path.resolve(path.dirname(file), link);
+    } catch {}
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  let mode = null;
+  try {
+    mode = fs.statSync(target).mode & 0o7777;
+  } catch {}
+  const tmp = `${target}.ccnotify-${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`, mode === null ? undefined : { mode });
+    if (mode !== null) fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+// Copies the current file (the symlink target, when it is one) to <settingsFile>.ccnotify.bak.
+function backupSettings(file) {
+  const bak = `${file}.ccnotify.bak`;
+  fs.copyFileSync(file, bak);
+  try {
+    fs.chmodSync(bak, fs.statSync(file).mode & 0o7777);
+  } catch {}
 }
 
 export function run(argv) {
@@ -126,8 +175,13 @@ export function run(argv) {
       console.log(`  Hooks already configured in ${settingsFile}`);
       return 0;
     }
-    if (loaded.exists) fs.copyFileSync(settingsFile, `${settingsFile}.ccnotify.bak`);
-    writeSettings(settingsFile, next);
+    try {
+      if (loaded.exists) backupSettings(settingsFile);
+      writeSettings(settingsFile, next);
+    } catch (err) {
+      console.error(`  Error: could not write ${settingsFile} (${err.message})`);
+      return 1;
+    }
     console.log(`  Hooks configured in ${settingsFile}: ${EVENTS.join(", ")}`);
     return 0;
   }
@@ -141,8 +195,14 @@ export function run(argv) {
     console.log("  No hooks found to remove.");
     return 0;
   }
-  writeSettings(settingsFile, next);
-  console.log("  Hooks removed.");
+  try {
+    backupSettings(settingsFile);
+    writeSettings(settingsFile, next);
+  } catch (err) {
+    console.error(`  Error: could not write ${settingsFile} (${err.message})`);
+    return 1;
+  }
+  console.log(`  Hooks removed (backup at ${settingsFile}.ccnotify.bak).`);
   return 0;
 }
 

@@ -73,13 +73,20 @@ try {
         }
 
         # Best-effort cleanup of leftover per-process DLLs and DLLs from older versions of ToastHost.cs.
-        # A DLL that another process has loaded is locked: its removal fails and it is skipped.
+        # A per-process DLL (ToastHost-<hash>-<pid>.dll) may belong to another process that has just compiled it and
+        # not loaded it yet, so it is removed only once it is more than 10 minutes old. Cached DLLs of other hashes
+        # (ToastHost-<hash>.dll) are from older versions and are removed right away. A DLL that another process has
+        # loaded is locked: its removal fails and it is skipped.
+        $staleBefore = (Get-Date).AddMinutes(-10)
         Get-ChildItem -LiteralPath $binDir -Filter 'ToastHost-*.dll' -File -ErrorAction SilentlyContinue | ForEach-Object {
             if ($_.FullName -ne $dll -and $_.FullName -ne $tmp) {
-                try {
-                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-                } catch {
-                    # Still in use: leave it for a later run.
+                $perProcess = $_.Name -match '^ToastHost-[0-9a-f]+-\d+\.dll$'
+                if ((-not $perProcess) -or ($_.LastWriteTime -lt $staleBefore)) {
+                    try {
+                        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                    } catch {
+                        # Still in use: leave it for a later run.
+                    }
                 }
             }
         }
@@ -107,11 +114,26 @@ catch {
         # Nothing else to do: the hook must never block Claude Code.
     }
     # A daemon that failed while starting must not leave "starting" behind, or hooks would hold their toasts.
+    # The heartbeat is removed only while this process holds the daemon mutex: then no daemon is running and none
+    # can start during the check, so the heartbeat of a legitimate daemon is never deleted.
     try {
         if ($Daemon -and $Root) {
             $hb = Join-Path $Root 'daemon.heartbeat'
-            if ((Test-Path -LiteralPath $hb) -and ((Get-Content -LiteralPath $hb -Raw) -like 'starting*')) {
-                Remove-Item -LiteralPath $hb -Force -ErrorAction SilentlyContinue
+            $mutex = New-Object System.Threading.Mutex($false, 'Local\ClaudeCodeToastDaemon')
+            $owned = $false
+            try {
+                try {
+                    $owned = $mutex.WaitOne(0)
+                } catch [System.Threading.AbandonedMutexException] {
+                    $owned = $true
+                }
+                if ($owned -and (Test-Path -LiteralPath $hb) -and ((Get-Content -LiteralPath $hb -Raw) -like 'starting*')) {
+                    Remove-Item -LiteralPath $hb -Force -ErrorAction SilentlyContinue
+                }
+            }
+            finally {
+                if ($owned) { try { $mutex.ReleaseMutex() } catch { } }
+                $mutex.Close()
             }
         }
     }

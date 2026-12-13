@@ -8,6 +8,7 @@
 //   --stop                asks a running daemon to quit
 //   --reset               forgets the cached runtime paths
 //   --init-config         creates the default config if it is missing
+//   --purge-windows       stops the daemon and removes %LOCALAPPDATA%\claude-code-toast (used by uninstall.sh)
 
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -32,7 +33,10 @@ const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const HEARTBEAT_FRESH_MS = 15000;
 const STARTING_WINDOW_MS = 30000;
 const CONSUME_WAIT_MS = 1500;
-const CLI_FLAGS = ["--test", "--status", "--stop", "--reset", "--init-config"];
+const DEBUG_LOG_MAX_BYTES = 256 * 1024;
+const ONESHOT_MAX_AGE_MS = 10 * 60 * 1000;
+export const WIN_ROOT_NAME = "claude-code-toast";
+const CLI_FLAGS = ["--test", "--status", "--stop", "--reset", "--init-config", "--purge-windows"];
 
 export const DEFAULT_CONFIG = {
   duration: 6,
@@ -76,12 +80,24 @@ export function debugEnabled(cfg) {
   return process.env.CCNOTIFY_DEBUG === "1" || cfg?.debug === true;
 }
 
+// Moves `file` to `file.1` (replacing an older `.1`) once it is larger than `maxBytes`. Keeps one generation.
+export function rotateLog(file, maxBytes = DEBUG_LOG_MAX_BYTES) {
+  try {
+    if (fs.statSync(file).size <= maxBytes) return false;
+    fs.renameSync(file, `${file}.1`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Appends only when `enabled` is true (config.debug, CCNOTIFY_DEBUG=1, or a forced error).
-export function debugLog(message, enabled = false) {
+export function debugLog(message, enabled = false, file = DEBUG_LOG) {
   if (!enabled) return;
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.appendFileSync(DEBUG_LOG, `${new Date().toISOString()} ${message}\n`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    rotateLog(file);
+    fs.appendFileSync(file, `${new Date().toISOString()} ${message}\n`);
   } catch {}
 }
 
@@ -109,8 +125,79 @@ function cloneValue(v) {
   return v;
 }
 
+const isBool = (v) => typeof v === "boolean";
+const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
+const isNonNegative = (v) => isFiniteNumber(v) && v >= 0;
+const isString = (v) => typeof v === "string";
+const isStringArray = (v) => Array.isArray(v) && v.every(isString);
+
+// Expected type of each config key. A value that fails its check is replaced by the default and reported.
+// Leaves are [check, description]; nested objects are sections.
+const CONFIG_SCHEMA = {
+  duration: [isNonNegative, "a number >= 0"],
+  position: [isString, "a string"],
+  monitor: [(v) => isString(v) || isFiniteNumber(v), "a string or a number"],
+  minElapsed: [isNonNegative, "a number >= 0"],
+  theme: [isString, "a string"],
+  themeOverrides: [isPlainObject, "an object"],
+  opacity: [isFiniteNumber, "a number"],
+  backdrop: [isString, "a string"],
+  maxVisible: [(v) => isFiniteNumber(v) && v >= 1, "a number >= 1"],
+  maxBodyChars: [(v) => isFiniteNumber(v) && v >= 1, "a number >= 1"],
+  clickAction: [isString, "a string"],
+  focusProcesses: [isStringArray, "an array of strings"],
+  events: {
+    stop: [isBool, "a boolean"],
+    subagentStop: [isBool, "a boolean"],
+    notification: [isBool, "a boolean"],
+  },
+  notificationTypes: {
+    ignore: [isStringArray, "an array of strings"],
+    sticky: [isStringArray, "an array of strings"],
+  },
+  ignoreProjects: [isStringArray, "an array of strings"],
+  daemon: {
+    enabled: [isBool, "a boolean"],
+    idleMinutes: [isNonNegative, "a number >= 0"],
+  },
+  sound: {
+    enabled: [isBool, "a boolean"],
+    file: [(v) => v === null || isString(v), "a string or null"],
+  },
+  debug: [isBool, "a boolean"],
+};
+
+function normalizeSection(user, schema, prefix, warnings) {
+  const out = {};
+  for (const key of Object.keys(user)) {
+    const value = user[key];
+    if (value === undefined) continue;
+    const rule = schema[key];
+    const name = `${prefix}${key}`;
+    if (!rule) {
+      out[key] = cloneValue(value); // unknown keys are kept as they are
+    } else if (Array.isArray(rule)) {
+      if (rule[0](value)) out[key] = cloneValue(value);
+      else warnings.push(`"${name}" must be ${rule[1]}, using default`);
+    } else if (!isPlainObject(value)) {
+      warnings.push(`"${name}" must be an object, using default`);
+    } else {
+      out[key] = normalizeSection(value, rule, `${name}.`, warnings);
+    }
+  }
+  return out;
+}
+
+// Merges a user config over the defaults. Values of the wrong type (null included) fall back to their default,
+// and each one is described in `warnings`. Never throws.
+export function normalizeConfig(cfg) {
+  const warnings = [];
+  const user = isPlainObject(cfg) ? normalizeSection(cfg, CONFIG_SCHEMA, "", warnings) : {};
+  return { config: deepMerge(DEFAULT_CONFIG, user), warnings };
+}
+
 function withDefaults(cfg) {
-  return deepMerge(DEFAULT_CONFIG, isPlainObject(cfg) ? cfg : {});
+  return normalizeConfig(cfg).config;
 }
 
 // Reads the config. A missing file is created with defaults (unless createIfMissing is false).
@@ -125,17 +212,19 @@ export function readConfig(file = CONFIG_FILE, { createIfMissing = true } = {}) 
         created = true;
       } catch {}
     }
-    return { config: withDefaults({}), error: null, created, missing: true };
+    return { config: withDefaults({}), error: null, warnings: [], created, missing: true };
   }
+  let parsed;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!isPlainObject(parsed)) throw new Error("top-level value must be a JSON object");
-    return { config: withDefaults(parsed), error: null, created: false, missing: false };
   } catch (err) {
     const error = err.message;
     debugLog(`config not loaded from ${file}: ${error}`, true);
-    return { config: withDefaults({}), error, created: false, missing: false };
+    return { config: withDefaults({}), error, warnings: [], created: false, missing: false };
   }
+  const { config, warnings } = normalizeConfig(parsed);
+  return { config, error: null, warnings, created: false, missing: false };
 }
 
 export function loadConfig(file = CONFIG_FILE) {
@@ -430,30 +519,88 @@ function wslPath(flag, value) {
   return out;
 }
 
-function resolveLocalAppData() {
+// Decodes what a Windows command printed for %LOCALAPPDATA% and returns the path, or null when the output is not a
+// usable path. Accepts a string, or a Buffer in UTF-8 (with or without BOM) or UTF-16LE (with or without BOM, as
+// printed by `cmd.exe /u`). The last non-empty line wins, so banners or warnings printed before it are skipped.
+export function parseLocalAppDataOutput(output) {
+  let text;
+  if (Buffer.isBuffer(output)) text = decodeWindowsOutput(output);
+  else if (typeof output === "string") text = output;
+  else return null;
+  const lines = text
+    .replace(/^\uFEFF/, "")
+    .replace(/\u0000/g, "")
+    .split(/\r\n|\r|\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const value = lines[lines.length - 1] || "";
+  // "%LOCALAPPDATA%" comes back verbatim when the variable is not set; U+FFFD means the text was mis-decoded.
+  if (!value || value.includes("%") || value.includes("\uFFFD")) return null;
+  // A drive path (C:\...) or a UNC path (\\server\share\...).
+  if (!/^(?:[A-Za-z]:\\|\\\\[^\\])/.test(value)) return null;
+  return value.length > 3 ? value.replace(/\\+$/, "") : value;
+}
+
+function decodeWindowsOutput(buf) {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le");
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString("utf8");
+  // Without a BOM: UTF-16LE text that is mostly ASCII has a zero in most odd bytes, UTF-8 text never does.
+  let pairs = 0;
+  let zeros = 0;
+  for (let i = 1; i < buf.length; i += 2) {
+    pairs += 1;
+    if (buf[i] === 0) zeros += 1;
+  }
+  if (pairs > 0 && zeros / pairs > 0.5) return buf.toString("utf16le");
+  return buf.toString("utf8");
+}
+
+// Ways to read %LOCALAPPDATA% from WSL, tried in order. None of them depends on the OEM code page:
+// wslvar (from wslu, when installed), PowerShell with UTF-8 output, and cmd.exe /u (UTF-16LE output).
+export function localAppDataCommands(powershell = fs.existsSync(WIN_POWERSHELL) ? WIN_POWERSHELL : "powershell.exe") {
+  return [
+    ["wslvar", ["LOCALAPPDATA"]],
+    [
+      powershell,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Environment]::GetFolderPath('LocalApplicationData')",
+      ],
+    ],
+    ["cmd.exe", ["/d", "/u", "/c", "echo %LOCALAPPDATA%"]],
+  ];
+}
+
+// `exec` has the signature of execFileSync and returns a Buffer (injected by the tests).
+export function resolveLocalAppData({ exec = execFileSync, commands = null } = {}) {
   if (IS_WIN) {
     if (process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA;
     throw new Error("LOCALAPPDATA is not set");
   }
-  let out;
-  try {
-    out = execFileSync("cmd.exe", ["/d", "/c", "echo %LOCALAPPDATA%"], {
-      cwd: fs.existsSync("/mnt/c") ? "/mnt/c" : undefined,
-      encoding: "utf8",
-      timeout: 8000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    throw new Error("cmd.exe is not reachable (is this WSL2 with Windows interop enabled?)");
+  const tried = [];
+  for (const [file, args] of commands || localAppDataCommands()) {
+    try {
+      const out = exec(file, args, {
+        cwd: fs.existsSync("/mnt/c") ? "/mnt/c" : undefined,
+        timeout: 8000,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      const value = parseLocalAppDataOutput(out);
+      if (value) return value;
+      tried.push(`${path.basename(file)}: unusable output`);
+    } catch (err) {
+      tried.push(`${path.basename(file)}: ${(err && err.code) || "failed"}`);
+    }
   }
-  const lines = out.replace(/\r/g, "").split("\n").map((s) => s.trim()).filter(Boolean);
-  const value = lines[lines.length - 1] || "";
-  if (!value || value.includes("%")) throw new Error("could not resolve %LOCALAPPDATA% through cmd.exe");
-  return value;
+  throw new Error(`could not resolve %LOCALAPPDATA% (is this WSL2 with Windows interop enabled?) [${tried.join("; ")}]`);
 }
 
 // Locates the Windows-side toast root and the matching WSL paths. Cached in runtime.json.
-export function resolveRuntime({ useCache = true } = {}) {
+// With create: false nothing is created on either side (used by --purge-windows).
+export function resolveRuntime({ useCache = true, create = true } = {}) {
   const toastPs1 = path.join(SCRIPT_DIR, "toast.ps1");
   if (useCache) {
     const cached = readJson(RUNTIME_FILE);
@@ -468,11 +615,10 @@ export function resolveRuntime({ useCache = true } = {}) {
     }
   }
   const localAppData = resolveLocalAppData();
-  const rootWin = `${localAppData}\\claude-code-toast`;
+  const rootWin = `${localAppData}\\${WIN_ROOT_NAME}`;
   const rootLocal = IS_WIN ? rootWin : wslPath("-u", rootWin);
   const toastPs1Win = IS_WIN ? toastPs1 : wslPath("-w", toastPs1);
   const powershell = !IS_WIN && isWsl() && fs.existsSync(WIN_POWERSHELL) ? WIN_POWERSHELL : "powershell.exe";
-  for (const dir of ["queue", "oneshot"]) fs.mkdirSync(path.join(rootLocal, dir), { recursive: true });
   const runtime = {
     version: RUNTIME_VERSION,
     toastPs1,
@@ -483,6 +629,8 @@ export function resolveRuntime({ useCache = true } = {}) {
     rootLocal,
     resolvedAt: new Date().toISOString(),
   };
+  if (!create) return runtime;
+  for (const dir of ["queue", "oneshot"]) fs.mkdirSync(path.join(rootLocal, dir), { recursive: true });
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(RUNTIME_FILE, `${JSON.stringify(runtime, null, 2)}\n`);
@@ -556,8 +704,38 @@ function writeQueueMessage(rt, message) {
   return name;
 }
 
+// Removes payload files in oneshot/ that PowerShell never picked up (it deletes each one as soon as it reads it).
+export function pruneOneshot(rt, now = Date.now(), maxAgeMs = ONESHOT_MAX_AGE_MS) {
+  const dir = path.join(rt.rootLocal, "oneshot");
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const file = path.join(dir, name);
+    try {
+      if (now - fs.statSync(file).mtimeMs > maxAgeMs) {
+        fs.unlinkSync(file);
+        removed += 1;
+      }
+    } catch {}
+  }
+  return removed;
+}
+
+// -IdleMinutes is an [int] parameter in toast.ps1: anything else would make PowerShell fail before its error log.
+function idleMinutesArg(value) {
+  const n = Math.round(Number(value));
+  return String(Number.isFinite(n) ? Math.min(Math.max(n, 0), 100000) : DEFAULT_CONFIG.daemon.idleMinutes);
+}
+
 // Returns "daemon", "daemon-starting", "daemon-spawned" or "oneshot" to describe how the toast was handed off.
-export async function deliver(payload, rawCfg, rt) {
+// `spawn(rt, args)` starts toast.ps1 and `consumeWaitMs` bounds the wait for a live daemon (both injected by the tests).
+export async function deliver(payload, rawCfg, rt, { spawn: spawnFn = spawnPowerShell, consumeWaitMs = CONSUME_WAIT_MS } = {}) {
   const cfg = withDefaults(rawCfg);
   if (cfg.daemon.enabled) {
     const name = writeQueueMessage(rt, payload);
@@ -566,29 +744,42 @@ export async function deliver(payload, rawCfg, rt) {
     if (isDaemonAlive(rt)) {
       // A fresh heartbeat usually means the daemon will take the file within ~150ms.
       // Clocks on WSL and Windows can drift, so the heartbeat alone is not trusted.
-      const deadline = Date.now() + CONSUME_WAIT_MS;
+      const deadline = Date.now() + consumeWaitMs;
       while (Date.now() < deadline) {
         if (!fs.existsSync(path.join(rt.rootLocal, "queue", `${name}.json`))) return "daemon";
-        await sleep(100);
+        await sleep(Math.min(100, consumeWaitMs));
       }
+      if (!fs.existsSync(path.join(rt.rootLocal, "queue", `${name}.json`))) return "daemon";
     }
-    spawnPowerShell(rt, ["-Daemon", "-Root", rt.rootWin, "-IdleMinutes", String(cfg.daemon.idleMinutes)]);
+    spawnFn(rt, ["-Daemon", "-Root", rt.rootWin, "-IdleMinutes", idleMinutesArg(cfg.daemon.idleMinutes)]);
     return "daemon-spawned";
   }
+  pruneOneshot(rt);
   const file = `${randomName()}.json`;
   fs.writeFileSync(path.join(rt.rootLocal, "oneshot", file), JSON.stringify(payload));
-  spawnPowerShell(rt, ["-PayloadFile", `${rt.rootWin}\\oneshot\\${file}`]);
+  spawnFn(rt, ["-PayloadFile", `${rt.rootWin}\\oneshot\\${file}`]);
   return "oneshot";
 }
 
-// Clears the sticky toasts of one session. It is sent only to a running daemon (it never starts one), it does not
-// wait for the daemon to act on it, and it never throws.
-export function dismissSession(sessionId, rawCfg, { runtime = () => resolveRuntime() } = {}) {
+// The runtime from runtime.json, without running anything or creating directories. Null when there is none.
+export function cachedRuntime() {
+  const cached = readJson(RUNTIME_FILE);
+  if (!cached || cached.version !== RUNTIME_VERSION || cached.toastPs1 !== path.join(SCRIPT_DIR, "toast.ps1")) return null;
+  if (typeof cached.rootLocal !== "string" || typeof cached.rootWin !== "string") return null;
+  return cached;
+}
+
+// Clears the sticky toasts of one session. The dismiss is queued whether or not the heartbeat looks fresh: the WSL
+// clock can lag behind Windows (after sleep, for example), so the heartbeat age is not reliable here. A daemon that
+// starts later has no toasts of that session yet, so a dismiss it finds is a no-op, and it drops queue files older
+// than 5 minutes. It never starts a daemon, never waits, and never throws. The default runtime is the cached one
+// only: without it no toast was delivered yet, so there is nothing to clear, and nothing is run or created.
+export function dismissSession(sessionId, rawCfg, { runtime = cachedRuntime } = {}) {
   try {
     const cfg = withDefaults(rawCfg);
     if (!cfg.daemon.enabled || !nonEmptyString(sessionId)) return false;
     const rt = runtime();
-    if (!isDaemonAlive(rt)) return false;
+    if (!rt || !fs.existsSync(path.join(rt.rootLocal, "queue"))) return false;
     writeQueueMessage(rt, { cmd: "dismiss-session", sessionId: sanitizeSessionId(sessionId) });
     return true;
   } catch {
@@ -619,7 +810,10 @@ export async function handleHook(input, rawCfg = {}) {
     (event === "Stop" || event === "SubagentStop") &&
     !nonEmptyString(input.last_assistant_message) &&
     !nonEmptyString(input.assistant_message);
-  const transcriptText = needsTranscript ? lastAssistantFromTranscript(input.transcript_path) : "";
+  // A subagent's own transcript, when Claude Code sends it; transcript_path is the main session's.
+  const transcriptFile =
+    event === "SubagentStop" && nonEmptyString(input.agent_transcript_path) ? input.agent_transcript_path : input.transcript_path;
+  const transcriptText = needsTranscript ? lastAssistantFromTranscript(transcriptFile) : "";
 
   const toast = decideToast(input, cfg, { elapsedSecs, transcriptText });
   if (!toast) return "none";
@@ -676,9 +870,10 @@ async function runTest(which) {
 }
 
 function runStatus() {
-  const { error, missing } = readConfig(CONFIG_FILE, { createIfMissing: false });
+  const { error, warnings, missing } = readConfig(CONFIG_FILE, { createIfMissing: false });
   console.log(`config:    ${CONFIG_FILE}${missing ? " (missing, defaults in use)" : ""}`);
   if (error) console.log(`config error: ${error} (defaults in use, file left untouched)`);
+  for (const warning of warnings) console.log(`config warning: ${warning}`);
   console.log(`debug log: ${DEBUG_LOG}`);
   let rt = null;
   try {
@@ -712,6 +907,61 @@ function runStop() {
   }
   writeQueueMessage(rt, { cmd: "quit" });
   console.log("claude-code-toast: asked the daemon to quit");
+  return 0;
+}
+
+// True only for a toast root that is exactly <LOCALAPPDATA>\claude-code-toast on both sides. Guards --purge-windows
+// against removing an empty, generic or unexpected path.
+export function isPurgeableRoot(rt) {
+  if (!rt || typeof rt.rootWin !== "string" || typeof rt.rootLocal !== "string") return false;
+  if (typeof rt.localAppData !== "string" || !/^(?:[A-Za-z]:\\|\\\\[^\\])/.test(rt.localAppData)) return false;
+  if (rt.rootWin !== `${rt.localAppData}\\${WIN_ROOT_NAME}`) return false;
+  if (!rt.rootWin.endsWith(`\\${WIN_ROOT_NAME}`)) return false;
+  const local = IS_WIN ? path.win32.normalize(rt.rootLocal) : path.posix.normalize(rt.rootLocal);
+  if (!path.isAbsolute(local)) return false;
+  const parent = path.dirname(local);
+  if (path.basename(local) !== WIN_ROOT_NAME || parent === local || path.dirname(parent) === parent) return false;
+  return true;
+}
+
+// Removes %LOCALAPPDATA%\claude-code-toast (queue, compiled DLLs, logs). Stops a running daemon first and gives it a
+// few seconds to exit so its files are no longer in use.
+async function runPurgeWindows() {
+  let rt;
+  try {
+    rt = resolveRuntime({ create: false });
+  } catch (err) {
+    console.log(`claude-code-toast: nothing to remove on the Windows side (${err.message})`);
+    return 0;
+  }
+  if (!isPurgeableRoot(rt)) {
+    console.error(`claude-code-toast: refusing to remove unexpected path ${JSON.stringify(rt.rootLocal)}`);
+    return 1;
+  }
+  if (!fs.existsSync(rt.rootLocal)) {
+    console.log(`claude-code-toast: ${rt.rootWin} does not exist`);
+    return 0;
+  }
+  try {
+    if (fs.lstatSync(rt.rootLocal).isSymbolicLink()) {
+      console.error(`claude-code-toast: refusing to remove ${rt.rootLocal}: it is a symbolic link`);
+      return 1;
+    }
+  } catch {}
+  if (isDaemonAlive(rt) && !daemonStarting(rt)) {
+    try {
+      writeQueueMessage(rt, { cmd: "quit" });
+    } catch {}
+  }
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && heartbeatAgeMs(rt) !== null) await sleep(250);
+  try {
+    fs.rmSync(rt.rootLocal, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 });
+  } catch (err) {
+    console.error(`claude-code-toast: could not fully remove ${rt.rootWin} (${err.code || err.message}). Remove it by hand.`);
+    return 1;
+  }
+  console.log(`claude-code-toast: removed ${rt.rootWin}`);
   return 0;
 }
 
@@ -776,6 +1026,7 @@ export async function main(argv = []) {
     if (flag === "--stop") return runStop();
     if (flag === "--reset") return runReset();
     if (flag === "--init-config") return runInitConfig();
+    if (flag === "--purge-windows") return await runPurgeWindows();
     await runHook();
     return 0;
   } catch (err) {

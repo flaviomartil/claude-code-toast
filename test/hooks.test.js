@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { hookCommand, isOurs } from "../scripts/hooks.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HOOKS = path.join(here, "..", "scripts", "hooks.mjs");
 const EVENTS = ["UserPromptSubmit", "Stop", "SubagentStop", "Notification"];
@@ -144,6 +146,128 @@ describe("hooks.mjs install", () => {
   });
 });
 
+describe("writing settings.json", () => {
+  test("a symlinked settings.json stays a symlink and its target is updated", () => {
+    const { dir, settings } = workspace();
+    const real = path.join(dir, "dotfiles", "claude-settings.json");
+    fs.mkdirSync(path.dirname(real), { recursive: true });
+    fs.writeFileSync(real, JSON.stringify({ theme: "dark" }));
+    fs.symlinkSync(path.relative(path.dirname(settings), real), settings);
+
+    assert.equal(hooksCli("install", settings).status, 0);
+    assert.ok(fs.lstatSync(settings).isSymbolicLink(), "still a symlink after install");
+    assert.equal(ourCommands(readJson(real)).length, EVENTS.length);
+    assert.deepEqual(readJson(`${settings}.ccnotify.bak`), { theme: "dark" });
+
+    assert.equal(hooksCli("uninstall", settings).status, 0);
+    assert.ok(fs.lstatSync(settings).isSymbolicLink(), "still a symlink after uninstall");
+    assert.deepEqual(readJson(real), { theme: "dark" });
+    assert.deepEqual(fs.readdirSync(path.dirname(real)).sort(), ["claude-settings.json"], "no temp file left next to the target");
+  });
+
+  test("the permissions of the existing file are kept", { skip: process.platform === "win32" }, () => {
+    const { settings } = workspace();
+    fs.writeFileSync(settings, JSON.stringify({ theme: "dark" }));
+    fs.chmodSync(settings, 0o600);
+    assert.equal(hooksCli("install", settings).status, 0);
+    assert.equal(fs.statSync(settings).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(`${settings}.ccnotify.bak`).mode & 0o777, 0o600);
+    assert.equal(hooksCli("uninstall", settings).status, 0);
+    assert.equal(fs.statSync(settings).mode & 0o777, 0o600);
+  });
+});
+
+describe("isOurs", () => {
+  test("recognises a 1.x hook from a renamed clone by its exact shape and the toast.ps1 next to it", () => {
+    const clone = fs.mkdtempSync(path.join(os.tmpdir(), "renamed-clone-"));
+    fs.mkdirSync(path.join(clone, "src"));
+    fs.writeFileSync(path.join(clone, "src", "notify.js"), "");
+    fs.writeFileSync(path.join(clone, "src", "toast.ps1"), "");
+    const v1 = `/home/u/.bun/bin/bun ${clone}/src/notify.js`;
+    assert.equal(isOurs(v1, NOTIFY), true);
+    assert.equal(isOurs(`'/usr/bin/node' '${clone}/src/notify.js'`, NOTIFY), true, "2.x shape from another clone");
+
+    const { settings } = workspace();
+    fs.writeFileSync(settings, JSON.stringify({ hooks: { Stop: [legacyEntry(v1)] } }));
+    hooksCli("install", settings);
+    const commands = readJson(settings).hooks.Stop.map((e) => e.hooks[0].command);
+    assert.equal(commands.length, 1, "the renamed 1.x hook was replaced, not duplicated");
+  });
+
+  test("leaves third-party hooks alone", () => {
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "other-tool-"));
+    fs.mkdirSync(path.join(other, "src"));
+    fs.writeFileSync(path.join(other, "src", "notify.js"), "");
+    // Same shape as a 1.x hook, but no toast.ps1 next to it.
+    assert.equal(isOurs(`/usr/bin/bun ${other}/src/notify.js`, NOTIFY), false);
+    // Extra arguments, other scripts, or other runtimes do not match.
+    assert.equal(isOurs(`/usr/bin/bun ${other}/src/notify.js --flag`, NOTIFY), false);
+    assert.equal(isOurs("/usr/bin/bun /opt/tool/src/notify.js", NOTIFY, { exists: () => false }), false);
+    assert.equal(isOurs("python3 /opt/tool/src/notify.js", NOTIFY, { exists: () => true }), false);
+    assert.equal(isOurs("echo notify.js", NOTIFY), false);
+    assert.equal(isOurs("/usr/bin/bun /opt/tool/notify.js", NOTIFY, { exists: () => true }), false);
+    assert.equal(isOurs(undefined, NOTIFY), false);
+  });
+
+  test("still recognises the current script and any claude-code-toast notify.js", () => {
+    assert.equal(isOurs(hookCommand(RUNTIME, NOTIFY), NOTIFY), true);
+    assert.equal(isOurs(`bun ${LEGACY_NOTIFY}`, NOTIFY), true);
+  });
+});
+
+// uninstall.sh talks to Windows through notify.js (--stop, --purge-windows), so it only runs where there is none.
+function onWslOrWindows() {
+  if (process.platform === "win32" || process.env.WSL_DISTRO_NAME || fs.existsSync("/mnt/c")) return true;
+  try {
+    return /microsoft/i.test(fs.readFileSync("/proc/version", "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+describe("uninstall.sh", { skip: onWslOrWindows() && "needs a host without Windows interop" }, () => {
+  const UNINSTALL = path.join(here, "..", "uninstall.sh");
+
+  function fakeHome(settingsText) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccnotify-uninstall-"));
+    const data = path.join(home, ".claude", "ccnotify");
+    fs.mkdirSync(path.join(data, "sessions"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".claude", "settings.json"), settingsText);
+    fs.writeFileSync(path.join(data, "config.json"), "{}");
+    fs.writeFileSync(path.join(data, "runtime.json"), "{}");
+    fs.writeFileSync(path.join(data, "sessions", "s.json"), "{}");
+    return { home, data };
+  }
+
+  function runUninstall(home) {
+    const env = { HOME: home, PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` };
+    return spawnSync("bash", [UNINSTALL], { env, encoding: "utf8" });
+  }
+
+  test("an invalid settings.json aborts with exit 1 and removes nothing", () => {
+    const { home, data } = fakeHome('{ "hooks": ');
+    const r = runUninstall(home);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /not valid JSON/);
+    assert.match(r.stderr, /no hooks or files were removed/);
+    assert.equal(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"), '{ "hooks": ');
+    assert.ok(fs.existsSync(path.join(data, "runtime.json")));
+    assert.ok(fs.existsSync(path.join(data, "sessions", "s.json")));
+  });
+
+  test("removes the hooks, runtime.json and sessions/, and keeps config.json", () => {
+    const { home, data } = fakeHome(JSON.stringify({ theme: "dark" }));
+    const settings = path.join(home, ".claude", "settings.json");
+    hooksCli("install", settings);
+    const r = runUninstall(home);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(readJson(settings), { theme: "dark" });
+    assert.equal(fs.existsSync(path.join(data, "runtime.json")), false);
+    assert.equal(fs.existsSync(path.join(data, "sessions")), false);
+    assert.ok(fs.existsSync(path.join(data, "config.json")));
+  });
+});
+
 describe("hooks.mjs uninstall", () => {
   test("removes only our hooks and drops event arrays that become empty", () => {
     const { settings } = workspace();
@@ -193,6 +317,18 @@ describe("hooks.mjs uninstall", () => {
     assert.equal(r.status, 0);
     assert.match(r.stdout, /No hooks found to remove/);
     assert.equal(fs.readFileSync(settings, "utf8"), text);
+  });
+
+  test("keeps a backup of the file before removing the hooks", () => {
+    const { settings } = workspace();
+    fs.writeFileSync(settings, JSON.stringify({ theme: "dark" }));
+    hooksCli("install", settings);
+    const installed = fs.readFileSync(settings, "utf8");
+    fs.rmSync(`${settings}.ccnotify.bak`);
+    const r = hooksCli("uninstall", settings);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fs.readFileSync(`${settings}.ccnotify.bak`, "utf8"), installed);
+    assert.deepEqual(readJson(settings), { theme: "dark" });
   });
 
   test("a missing settings file is not an error", () => {

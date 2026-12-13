@@ -197,6 +197,147 @@ describe("config file handling", () => {
   });
 });
 
+describe("config values of the wrong type", () => {
+  const D = N.DEFAULT_CONFIG;
+
+  test("null sections and scalars fall back to their defaults, with one warning each", () => {
+    const { config, warnings } = N.normalizeConfig({
+      sound: null,
+      events: null,
+      daemon: null,
+      notificationTypes: null,
+      themeOverrides: null,
+      theme: null,
+      duration: null,
+      ignoreProjects: null,
+      focusProcesses: null,
+      monitor: null,
+      debug: null,
+    });
+    assert.deepEqual(config, D);
+    assert.ok(warnings.includes('"sound" must be an object, using default'));
+    assert.ok(warnings.includes('"events" must be an object, using default'));
+    assert.ok(warnings.includes('"daemon" must be an object, using default'));
+    assert.ok(warnings.includes('"notificationTypes" must be an object, using default'));
+    assert.ok(warnings.includes('"theme" must be a string, using default'));
+    assert.equal(warnings.length, 11);
+  });
+
+  test("wrong types inside each section fall back key by key and keep the valid keys", () => {
+    const { config, warnings } = N.normalizeConfig({
+      sound: { enabled: "yes", file: 42 },
+      events: { stop: "true", subagentStop: true, notification: 1 },
+      daemon: { enabled: "no", idleMinutes: "30" },
+      notificationTypes: { ignore: "idle_prompt", sticky: [1, 2] },
+      duration: -1,
+      opacity: "0.5",
+      maxVisible: 0,
+      maxBodyChars: Infinity,
+      position: 7,
+      focusProcesses: ["Code", 3],
+    });
+    assert.deepEqual(config.sound, D.sound);
+    assert.deepEqual(config.events, { ...D.events, subagentStop: true });
+    assert.deepEqual(config.daemon, D.daemon);
+    assert.deepEqual(config.notificationTypes, D.notificationTypes);
+    assert.equal(config.duration, D.duration);
+    assert.equal(config.opacity, D.opacity);
+    assert.equal(config.maxVisible, D.maxVisible);
+    assert.equal(config.maxBodyChars, D.maxBodyChars);
+    assert.equal(config.position, D.position);
+    assert.deepEqual(config.focusProcesses, D.focusProcesses);
+    assert.ok(warnings.includes('"sound.enabled" must be a boolean, using default'));
+    assert.ok(warnings.includes('"sound.file" must be a string or null, using default'));
+    assert.ok(warnings.includes('"daemon.idleMinutes" must be a number >= 0, using default'));
+    assert.equal(warnings.length, 14);
+  });
+
+  test("valid values, sound.file null, a numeric monitor and unknown keys are kept without warnings", () => {
+    const { config, warnings } = N.normalizeConfig({ monitor: 1, sound: { enabled: false, file: null }, extra: { a: 1 } });
+    assert.deepEqual(warnings, []);
+    assert.equal(config.monitor, 1);
+    assert.deepEqual(config.sound, { enabled: false, file: null });
+    assert.deepEqual(config.extra, { a: 1 });
+  });
+
+  test("readConfig reports the warnings of a file with wrong types", () => {
+    const file = path.join(tmpDir("cfg-types"), "config.json");
+    fs.writeFileSync(file, JSON.stringify({ sound: null, duration: 9 }));
+    const { config, error, warnings } = N.readConfig(file);
+    assert.equal(error, null);
+    assert.equal(config.duration, 9);
+    assert.deepEqual(config.sound, D.sound);
+    assert.deepEqual(warnings, ['"sound" must be an object, using default']);
+  });
+
+  test("decideToast and buildPayload do not throw with null or wrongly typed sections", () => {
+    const bad = [
+      { sound: null, events: null, notificationTypes: null, daemon: null },
+      { events: "all", notificationTypes: [], ignoreProjects: "x", sound: "loud", maxBodyChars: "10" },
+      { events: { stop: null, notification: null }, notificationTypes: { ignore: null, sticky: null } },
+      null,
+      "nonsense",
+    ];
+    const inputs = [
+      { hook_event_name: "Stop", cwd: "/x/app", last_assistant_message: "ok" },
+      { hook_event_name: "SubagentStop", cwd: "/x/app", last_assistant_message: "ok" },
+      { hook_event_name: "Notification", cwd: "/x/app", notification_type: "permission_prompt", message: "Allow?" },
+    ];
+    for (const cfg of bad) {
+      for (const input of inputs) {
+        const toast = N.decideToast(input, cfg, { elapsedSecs: 60 });
+        if (toast) {
+          const payload = N.buildPayload(toast, cfg, "app", "s");
+          assert.equal(typeof payload.sound.enabled, "boolean");
+          assert.ok(Number.isFinite(payload.duration));
+        }
+      }
+    }
+    const stop = N.decideToast(inputs[0], { sound: null, events: null }, { elapsedSecs: 60 });
+    assert.equal(stop.kind, "done", "defaults apply: Stop is on");
+  });
+});
+
+describe("log and leftover file cleanup", () => {
+  test("debugLog rotates the log to .1 once it is over 256 KB, keeping one generation", () => {
+    const file = path.join(tmpDir("debuglog"), "debug.log");
+    fs.writeFileSync(file, "x".repeat(300 * 1024));
+    fs.writeFileSync(`${file}.1`, "older generation");
+    N.debugLog("fresh line", true, file);
+    assert.equal(fs.statSync(`${file}.1`).size, 300 * 1024);
+    assert.match(fs.readFileSync(file, "utf8"), /fresh line\n$/);
+    assert.ok(fs.statSync(file).size < 1024);
+  });
+
+  test("a small log is appended to, and nothing is written when debug is off", () => {
+    const file = path.join(tmpDir("debuglog-small"), "debug.log");
+    N.debugLog("one", true, file);
+    N.debugLog("two", true, file);
+    N.debugLog("three", false, file);
+    assert.equal(fs.readFileSync(file, "utf8").trim().split("\n").length, 2);
+    assert.equal(fs.existsSync(`${file}.1`), false);
+  });
+
+  test("isPurgeableRoot accepts only <LOCALAPPDATA>\\claude-code-toast", () => {
+    const good = {
+      localAppData: "C:\\Users\\João\\AppData\\Local",
+      rootWin: "C:\\Users\\João\\AppData\\Local\\claude-code-toast",
+      rootLocal: "/mnt/c/Users/João/AppData/Local/claude-code-toast",
+    };
+    assert.equal(N.isPurgeableRoot(good), true);
+    assert.equal(N.isPurgeableRoot(null), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootLocal: "" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootLocal: "/" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootLocal: "/claude-code-toast" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootLocal: "relative/claude-code-toast" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootLocal: "/mnt/c/Users/João/AppData/Local" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootLocal: "/mnt/c/Users/João/AppData/Local/claude-code-toast/.." }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootWin: "C:\\Users\\João\\AppData\\Local" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, rootWin: "C:\\claude-code-toast" }), false);
+    assert.equal(N.isPurgeableRoot({ ...good, localAppData: "" }), false);
+  });
+});
+
 describe("sessions and transcripts", () => {
   test("sanitizeSessionId keeps only safe characters", () => {
     assert.equal(N.sanitizeSessionId("../../etc/passwd"), "etcpasswd");
@@ -445,11 +586,193 @@ describe("starting daemon", () => {
   test("deliver queues the toast and returns without waiting or spawning while the daemon starts", async () => {
     const rt = fakeRuntime();
     writeHeartbeat(rt, `starting ${Date.now()}`);
+    const spawns = [];
     const started = Date.now();
-    const mode = await N.deliver({ kind: "done", body: "x" }, N.DEFAULT_CONFIG, rt);
+    // With a one-minute consume wait, waiting at all would take far longer than the 20 s bound below,
+    // so the bound is generous for a slow CI machine and still catches a wait.
+    const mode = await N.deliver({ kind: "done", body: "x" }, N.DEFAULT_CONFIG, rt, {
+      spawn: (r, args) => spawns.push(args),
+      consumeWaitMs: 60000,
+    });
     assert.equal(mode, "daemon-starting");
-    assert.ok(Date.now() - started < 1000, "must not wait for consumption");
+    assert.ok(Date.now() - started < 20000, "must not wait for consumption");
+    assert.deepEqual(spawns, []);
     assert.deepEqual(queuedMessages(rt), [{ kind: "done", body: "x" }]);
+  });
+});
+
+describe("deliver", () => {
+  const payload = { kind: "done", body: "x" };
+
+  function recorder() {
+    const calls = [];
+    const spawn = (rt, args) => calls.push(args);
+    return { calls, spawn };
+  }
+
+  test("a live daemon that takes the file: handed to the daemon, nothing spawned", async () => {
+    const rt = fakeRuntime();
+    writeHeartbeat(rt, String(Date.now()));
+    const { calls, spawn } = recorder();
+    // Plays the daemon: takes every queued file shortly after it is written.
+    const timer = setInterval(() => {
+      for (const name of fs.readdirSync(path.join(rt.rootLocal, "queue"))) {
+        fs.rmSync(path.join(rt.rootLocal, "queue", name), { force: true });
+      }
+    }, 20);
+    try {
+      const mode = await N.deliver(payload, N.DEFAULT_CONFIG, rt, { spawn, consumeWaitMs: 30000 });
+      assert.equal(mode, "daemon");
+      assert.deepEqual(calls, []);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  test("a live heartbeat whose daemon does not take the file: a daemon is spawned", async () => {
+    const rt = fakeRuntime();
+    writeHeartbeat(rt, String(Date.now()));
+    const { calls, spawn } = recorder();
+    const mode = await N.deliver(payload, N.DEFAULT_CONFIG, rt, { spawn, consumeWaitMs: 150 });
+    assert.equal(mode, "daemon-spawned");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], ["-Daemon", "-Root", rt.rootWin, "-IdleMinutes", "60"]);
+    assert.deepEqual(queuedMessages(rt), [payload], "the toast stays queued for the new daemon");
+  });
+
+  test("no daemon (no heartbeat, or a stale one): a daemon is spawned right away", async () => {
+    for (const age of [null, 60000]) {
+      const rt = fakeRuntime();
+      if (age !== null) writeHeartbeat(rt, String(Date.now()), age);
+      const { calls, spawn } = recorder();
+      const started = Date.now();
+      const mode = await N.deliver(payload, N.DEFAULT_CONFIG, rt, { spawn, consumeWaitMs: 60000 });
+      assert.equal(mode, "daemon-spawned");
+      assert.ok(Date.now() - started < 20000, "does not wait for a daemon that is not there");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(queuedMessages(rt), [payload]);
+    }
+  });
+
+  test("a stale starting heartbeat no longer holds the toast back", async () => {
+    const rt = fakeRuntime();
+    writeHeartbeat(rt, `starting ${Date.now()}`, 45000);
+    const { calls, spawn } = recorder();
+    assert.equal(await N.deliver(payload, N.DEFAULT_CONFIG, rt, { spawn, consumeWaitMs: 100 }), "daemon-spawned");
+    assert.equal(calls.length, 1);
+  });
+
+  test("idleMinutes is passed to PowerShell as a whole number", async () => {
+    const rt = fakeRuntime();
+    const { calls, spawn } = recorder();
+    await N.deliver(payload, { daemon: { enabled: true, idleMinutes: 12.6 } }, rt, { spawn });
+    assert.equal(calls[0][4], "13");
+  });
+
+  test("oneshot mode writes the payload file and spawns PowerShell for it", async () => {
+    const rt = fakeRuntime();
+    fs.mkdirSync(path.join(rt.rootLocal, "oneshot"));
+    const { calls, spawn } = recorder();
+    const cfg = { daemon: { enabled: false, idleMinutes: 60 } };
+    const mode = await N.deliver(payload, cfg, rt, { spawn });
+    assert.equal(mode, "oneshot");
+    const files = fs.readdirSync(path.join(rt.rootLocal, "oneshot"));
+    assert.equal(files.length, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(rt.rootLocal, "oneshot", files[0]), "utf8")), payload);
+    assert.deepEqual(calls, [["-PayloadFile", `${rt.rootWin}\\oneshot\\${files[0]}`]]);
+    assert.deepEqual(queuedMessages(rt), [], "nothing goes to the daemon queue");
+  });
+
+  test("oneshot mode removes payload files left behind for more than a few minutes", async () => {
+    const rt = fakeRuntime();
+    const dir = path.join(rt.rootLocal, "oneshot");
+    fs.mkdirSync(dir);
+    const old = path.join(dir, "old.json");
+    const recent = path.join(dir, "recent.json");
+    fs.writeFileSync(old, "{}");
+    fs.writeFileSync(recent, "{}");
+    const longAgo = new Date(Date.now() - 60 * 60 * 1000);
+    fs.utimesSync(old, longAgo, longAgo);
+    await N.deliver(payload, { daemon: { enabled: false } }, rt, { spawn: () => {} });
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.existsSync(recent), true);
+  });
+});
+
+describe("reading %LOCALAPPDATA%", () => {
+  const utf16 = (s, bom = false) => Buffer.concat([bom ? Buffer.from([0xff, 0xfe]) : Buffer.alloc(0), Buffer.from(s, "utf16le")]);
+
+  test("plain UTF-8 output, with CRLF", () => {
+    assert.equal(N.parseLocalAppDataOutput(Buffer.from("C:\\Users\\test\\AppData\\Local\r\n")), "C:\\Users\\test\\AppData\\Local");
+    assert.equal(N.parseLocalAppDataOutput("C:\\Users\\test\\AppData\\Local\n"), "C:\\Users\\test\\AppData\\Local");
+  });
+
+  test("an accented user name in UTF-8, with and without a BOM", () => {
+    const value = "C:\\Users\\João\\AppData\\Local";
+    assert.equal(N.parseLocalAppDataOutput(Buffer.from(`${value}\r\n`, "utf8")), value);
+    assert.equal(N.parseLocalAppDataOutput(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(`${value}\r\n`)])), value);
+  });
+
+  test("an accented user name in UTF-16LE (cmd.exe /u), with and without a BOM", () => {
+    const value = "C:\\Users\\João\\AppData\\Local";
+    assert.equal(N.parseLocalAppDataOutput(utf16(`${value}\r\n`, true)), value);
+    assert.equal(N.parseLocalAppDataOutput(utf16(`${value}\r\n`)), value);
+    assert.equal(N.parseLocalAppDataOutput(utf16("C:\\Users\\Zoë Ångström\\AppData\\Local\r\n", true)), "C:\\Users\\Zoë Ångström\\AppData\\Local");
+  });
+
+  test("takes the last non-empty line, so warnings printed before it are skipped", () => {
+    const out = "'\\\\wsl.localhost\\Ubuntu\\home'\r\nCMD.EXE was started with the above path as the current directory.\r\n\r\nC:\\Users\\João\\AppData\\Local\r\n\r\n";
+    assert.equal(N.parseLocalAppDataOutput(Buffer.from(out)), "C:\\Users\\João\\AppData\\Local");
+    assert.equal(N.parseLocalAppDataOutput(utf16(out, true)), "C:\\Users\\João\\AppData\\Local");
+  });
+
+  test("an unresolved variable, mis-decoded text, or something that is not a path gives null", () => {
+    assert.equal(N.parseLocalAppDataOutput("%LOCALAPPDATA%\r\n"), null);
+    assert.equal(N.parseLocalAppDataOutput(utf16("%LOCALAPPDATA%\r\n", true)), null);
+    // CP850 bytes for "João" read as UTF-8: the 0xC6 byte becomes U+FFFD.
+    assert.equal(N.parseLocalAppDataOutput(Buffer.from([...Buffer.from("C:\\Users\\Jo"), 0xc6, ...Buffer.from("o\\AppData\\Local\r\n")])), null);
+    assert.equal(N.parseLocalAppDataOutput(""), null);
+    assert.equal(N.parseLocalAppDataOutput("\r\n\r\n"), null);
+    assert.equal(N.parseLocalAppDataOutput("ECHO is on."), null);
+    assert.equal(N.parseLocalAppDataOutput(null), null);
+    assert.equal(N.parseLocalAppDataOutput(undefined), null);
+  });
+
+  test("a trailing backslash is dropped and UNC paths are accepted", () => {
+    assert.equal(N.parseLocalAppDataOutput("C:\\Users\\a\\AppData\\Local\\\r\n"), "C:\\Users\\a\\AppData\\Local");
+    assert.equal(N.parseLocalAppDataOutput("\\\\server\\home\\a\\Local\r\n"), "\\\\server\\home\\a\\Local");
+  });
+
+  test("tries wslvar, then PowerShell, then cmd.exe /u, and uses the first usable answer", () => {
+    const commands = N.localAppDataCommands("powershell.exe");
+    assert.deepEqual(commands.map(([file]) => file), ["wslvar", "powershell.exe", "cmd.exe"]);
+    assert.ok(commands[1][1].join(" ").includes("[Text.Encoding]::UTF8"));
+    assert.deepEqual(commands[2][1].slice(0, 3), ["/d", "/u", "/c"]);
+
+    const seen = [];
+    const exec = (file) => {
+      seen.push(file);
+      if (file === "wslvar") throw Object.assign(new Error("not found"), { code: "ENOENT" });
+      if (file === "powershell.exe") return Buffer.from("\r\n"); // unusable
+      return utf16("C:\\Users\\João\\AppData\\Local\r\n");
+    };
+    assert.equal(N.resolveLocalAppData({ exec, commands }), "C:\\Users\\João\\AppData\\Local");
+    assert.deepEqual(seen, ["wslvar", "powershell.exe", "cmd.exe"]);
+
+    const first = [];
+    const fast = (file) => {
+      first.push(file);
+      return Buffer.from("C:\\Users\\João\\AppData\\Local\n");
+    };
+    assert.equal(N.resolveLocalAppData({ exec: fast, commands }), "C:\\Users\\João\\AppData\\Local");
+    assert.deepEqual(first, ["wslvar"]);
+  });
+
+  test("throws a clear error when no command gives a usable answer", () => {
+    const exec = () => {
+      throw Object.assign(new Error("nope"), { code: "ENOENT" });
+    };
+    assert.throws(() => N.resolveLocalAppData({ exec, commands: N.localAppDataCommands("powershell.exe") }), /could not resolve %LOCALAPPDATA%/);
   });
 });
 
@@ -464,17 +787,33 @@ describe("clearing sticky toasts of a session", () => {
     assert.deepEqual(queuedMessages(rt), [{ cmd: "dismiss-session", sessionId: "sess-1" }]);
   });
 
-  test("does nothing when no daemon is running, and does not spawn one", () => {
+  test("queues the dismiss even when no heartbeat is found (it never spawns a daemon)", () => {
     const rt = fakeRuntime();
-    assert.equal(N.dismissSession("sess-1", cfg, { runtime: () => rt }), false);
-    assert.deepEqual(queuedMessages(rt), []);
+    assert.equal(N.dismissSession("sess-1", cfg, { runtime: () => rt }), true);
+    assert.deepEqual(queuedMessages(rt), [{ cmd: "dismiss-session", sessionId: "sess-1" }]);
   });
 
-  test("does nothing when the heartbeat is stale", () => {
+  test("queues the dismiss when the heartbeat looks stale, as it does when the WSL clock lags behind", () => {
     const rt = fakeRuntime();
     writeHeartbeat(rt, String(Date.now()), 60000);
+    assert.equal(N.dismissSession("sess-1", cfg, { runtime: () => rt }), true);
+    assert.deepEqual(queuedMessages(rt), [{ cmd: "dismiss-session", sessionId: "sess-1" }]);
+  });
+
+  test("a heartbeat from the future (WSL clock behind Windows) still gets the dismiss", () => {
+    const rt = fakeRuntime();
+    writeHeartbeat(rt, String(Date.now()), -60000);
+    assert.equal(N.isDaemonAlive(rt), false, "the age check alone would reject it");
+    assert.equal(N.dismissSession("sess-1", cfg, { runtime: () => rt }), true);
+    assert.equal(queuedMessages(rt).length, 1);
+  });
+
+  test("without a runtime, or without its queue directory, does nothing and creates nothing", () => {
+    assert.equal(N.dismissSession("sess-1", cfg, { runtime: () => null }), false);
+    const rt = fakeRuntime();
+    fs.rmSync(path.join(rt.rootLocal, "queue"), { recursive: true });
     assert.equal(N.dismissSession("sess-1", cfg, { runtime: () => rt }), false);
-    assert.deepEqual(queuedMessages(rt), []);
+    assert.equal(fs.existsSync(path.join(rt.rootLocal, "queue")), false);
   });
 
   test("does nothing when the daemon is disabled or the session id is empty", () => {
@@ -544,5 +883,21 @@ describe("command line (no Windows host needed)", () => {
   test("--stop without a reachable runtime exits 0", () => {
     const r = spawnSync(process.execPath, [NOTIFY, "--stop"], { env, encoding: "utf8" });
     assert.equal(r.status, 0);
+  });
+
+  test("--status lists config values that were ignored", () => {
+    const otherHome = tmpDir("home-warn");
+    fs.mkdirSync(path.join(otherHome, ".claude", "ccnotify"), { recursive: true });
+    fs.writeFileSync(path.join(otherHome, ".claude", "ccnotify", "config.json"), JSON.stringify({ sound: null, events: { stop: "yes" } }));
+    const r = spawnSync(process.execPath, [NOTIFY, "--status"], { env: { HOME: otherHome, PATH: "" }, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /config warning: "sound" must be an object, using default/);
+    assert.match(r.stdout, /config warning: "events\.stop" must be a boolean, using default/);
+  });
+
+  test("--purge-windows without a reachable runtime removes nothing and exits 0", () => {
+    const r = spawnSync(process.execPath, [NOTIFY, "--purge-windows"], { env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /nothing to remove/);
   });
 });

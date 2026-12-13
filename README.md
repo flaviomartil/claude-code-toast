@@ -9,7 +9,7 @@ Get a toast when Claude finishes a task or needs you: project name, how long the
 ## Features
 
 - **Useful content** — the toast shows the project name, the elapsed time for `Stop`, the cleaned-up text of Claude's last message (markdown removed, long text truncated), and a label that says what happened (`DONE`, `NEEDS PERMISSION`, `NEEDS INPUT`, ...).
-- **Stacking** — several toasts stack per corner without overlapping, newest closest to the edge. A new toast slides in, and identical repeats reset the existing toast instead of adding another.
+- **Stacking** — several toasts stack per corner without overlapping, newest closest to the edge. A new toast slides in, and identical repeats from the same session reset the existing toast instead of adding another.
 - **Resident daemon** — a hidden PowerShell process keeps the window ready, so toasts appear right away instead of waiting for a fresh PowerShell and a recompile. It exits on its own after an idle period and is started again by the next hook.
 - **Per-event styles** — completions, permission prompts, questions and errors each get their own colour and icon. Permission prompts are sticky by default.
 - **Hover to pause** — the countdown stops while the cursor is over a toast.
@@ -17,7 +17,7 @@ Get a toast when Claude finishes a task or needs you: project name, how long the
 - **Multi-monitor** — show toasts on the primary monitor, the monitor under the cursor, or a monitor you pick by index.
 - **DPI-aware** — sized per monitor, so a laptop screen and an external 4K screen both look right.
 - **Translucent rendering** — per-pixel alpha with antialiased rounded corners, no black box around the window.
-- **Experimental blur** — an optional DWM blur-behind backdrop (`backdrop: "blur"`). It depends on the Windows version and may not show behind every window.
+- **Experimental blur** — an optional DWM blur-behind backdrop (`backdrop: "blur"`). It depends on the Windows version and may not show behind every window. Because the toast is a per-pixel alpha (layered) window, the blur area does not follow the rounded corners: on Windows 10 it is a plain rectangle behind the toast, and on some builds it does not appear at all. Treat it as experimental.
 - **Themes** — `claude`, `github`, `minimal`, `midnight` and `light`, with per-colour overrides.
 - **Filters** — choose which notification types are ignored or sticky, which events are enabled, and which projects are skipped.
 - **Runs on Bun or Node** — the hook works with either runtime (Node 18 or newer).
@@ -56,7 +56,15 @@ Restart Claude Code afterwards.
 
 ### Upgrading
 
-Pull the new version and run `./install.sh` again. It replaces hooks written by older versions, including ones that point at an old clone location, and leaves your other hooks and settings alone. Your config is never overwritten.
+Pull the new version and run `./install.sh` again. It replaces hooks written by older versions and leaves your other hooks and settings alone. Your config is never overwritten.
+
+A hook command is treated as one of ours, and replaced, when any of these is true:
+
+1. it contains the path of this clone's `src/notify.js`;
+2. it contains both `claude-code-toast` and `notify.js` (a clone with the default folder name, anywhere);
+3. it is exactly the command format of 1.x (`<path>/bun <clone>/src/notify.js`) or 2.x (`'<path>/bun' '<clone>/src/notify.js'`, also with `node`), with nothing else on the line, and `<clone>/src/toast.ps1` still exists next to that `notify.js`.
+
+So a renamed clone is recognised as long as its files are still there. If you deleted a renamed clone before upgrading, its old hook does not match and stays in `settings.json`: remove it by hand. Hooks of other tools, including another tool's `src/notify.js` without a `toast.ps1` next to it, are never touched.
 
 ### Uninstall
 
@@ -65,7 +73,9 @@ cd claude-code-toast
 ./uninstall.sh
 ```
 
-This removes the hooks and stops the daemon. Your config stays at `~/.claude/ccnotify/config.json`.
+This removes the hooks (a backup is kept at `settings.json.ccnotify.bak`), stops the daemon, and removes the files the tool created: `%LOCALAPPDATA%\claude-code-toast` on the Windows side (through `node src/notify.js --purge-windows`), and `runtime.json`, `sessions/` and the debug logs in `~/.claude/ccnotify`. Your config stays at `~/.claude/ccnotify/config.json`.
+
+If `settings.json` is not valid JSON, the uninstaller still asks the daemon to stop, then exits with an error and removes nothing. Fix the file and run it again.
 
 ## Test
 
@@ -93,14 +103,14 @@ If the file is not valid JSON, the defaults are used, the file is left untouched
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `duration` | number | `6` | Seconds before a toast dismisses itself. `0` keeps it until you click. |
+| `duration` | number | `6` | Seconds before a toast dismisses itself. `0` makes every toast sticky: it stays until you click it, and like other sticky toasts it is also dismissed when that session sends its next prompt or Claude finishes its turn (`Stop`). |
 | `position` | string | `"bottom-right"` | `bottom-right`, `bottom-left`, `bottom-center`, `top-right`, `top-left`, `top-center`. |
 | `monitor` | string or number | `"primary"` | `"primary"`, `"cursor"` (the monitor under the mouse), or a 0-based monitor index such as `1`. |
 | `minElapsed` | number | `5` | Skip the `Stop` toast for tasks shorter than this many seconds. `0` shows every one. |
 | `theme` | string | `"claude"` | `claude`, `github`, `minimal`, `midnight`, `light`. |
 | `themeOverrides` | object | `{}` | Replace individual colours with `#rrggbb` values. Keys: `accent`, `bg`, `text`, `timer`, `brand`. |
 | `opacity` | number | `0.92` | Background opacity, from `0.3` to `1`. The text is not affected. |
-| `backdrop` | string | `"none"` | `"none"` or `"blur"` (experimental, see Features). |
+| `backdrop` | string | `"none"` | `"none"` or `"blur"` (experimental and rectangular on Windows 10, see Features). |
 | `maxVisible` | number | `4` | Most toasts shown at once in one corner. The oldest non-sticky toast leaves first. |
 | `maxBodyChars` | number | `300` | Longest message shown, in characters, ellipsis included. |
 | `clickAction` | string | `"focus"` | Left click: `"focus"` brings the terminal forward, then dismisses. `"dismiss"` only dismisses. |
@@ -136,6 +146,7 @@ If the file is not valid JSON, the defaults are used, the file is left untouched
 | `node src/notify.js --stop` | Asks a running daemon to quit. |
 | `node src/notify.js --reset` | Forgets the cached Windows paths. They are looked up again on the next run. |
 | `node src/notify.js --init-config` | Creates the default config if it is missing. |
+| `node src/notify.js --purge-windows` | Stops the daemon and removes `%LOCALAPPDATA%\claude-code-toast` (queue, compiled DLLs, error log). Used by `uninstall.sh`. It only removes a directory named exactly `claude-code-toast` directly inside `%LOCALAPPDATA%`. |
 
 Replace `node` with `bun` if you use Bun.
 
@@ -163,14 +174,16 @@ ToastHost.cs  (WinForms + GDI+)  ── resident daemon polls the queue every 15
     └── left click focuses the terminal, right/middle click dismisses
 ```
 
-The daemon writes a heartbeat file every few seconds. A hook that finds a fresh heartbeat drops its payload and waits briefly for the daemon to pick it up. If the heartbeat is stale, or the payload is still there after about 1.5 seconds, the hook starts the daemon. Only one daemon runs at a time: a named mutex makes any extra copy exit at once. While a daemon is compiling its window code, its heartbeat says `starting`, and hooks queue their toasts for it instead of starting a second daemon.
+The daemon writes a heartbeat file every few seconds. A hook that finds a fresh heartbeat drops its payload and waits briefly for the daemon to pick it up. If the heartbeat is stale, or the payload is still there after about 1.5 seconds, the hook starts the daemon. Only one daemon runs at a time: an extra copy waits up to 3 seconds for the named mutex (so it can take over from a daemon that is just exiting) and otherwise exits without leaving its `starting` marker behind. While a daemon is compiling its window code, its heartbeat says `starting`, and hooks queue their toasts for it instead of starting a second daemon.
 
 ## Troubleshooting
 
 - **No toast appears.** Run `node src/notify.js --status`. It shows the resolved Windows paths and whether the daemon is alive. Then run `--test`. If it fails, look in `%LOCALAPPDATA%\claude-code-toast\error.log`, which holds errors from the Windows side.
 - **Still nothing, or wrong paths after moving things.** Run `--reset`, then `--test`. This forces the runtime to look up the Windows paths again.
-- **Log the decisions.** Set `"debug": true` in the config, or run with `CCNOTIFY_DEBUG=1`, then check `~/.claude/ccnotify/debug.log`.
+- **Log the decisions.** Set `"debug": true` in the config, or run with `CCNOTIFY_DEBUG=1`, then check `~/.claude/ccnotify/debug.log`. The log is moved to `debug.log.1` once it passes 256 KB, so at most two files are kept.
 - **Config error.** `--status` shows the parse error. The file is never overwritten, so fix it by hand or delete it and run `--init-config`.
+- **Config warning.** A value of the wrong type (for example `"sound": null` or `"duration": "8"`) is ignored and its default is used. `--status` lists each one, for example `config warning: "sound" must be an object, using default`.
+- **`could not resolve %LOCALAPPDATA%`.** The Windows path is read with `wslvar` (if installed), then with PowerShell, then with `cmd.exe /u`, all in Unicode, so user names with accents such as `C:\Users\João` work. If all three fail, check that Windows interop is enabled (`powershell.exe` must run from WSL), then run `--reset` and `--status`.
 - **The daemon is gone.** It exits after `daemon.idleMinutes` without toasts, and it can stop when the WSL terminal that started it closes. The next hook starts it again automatically. Use `--status` to check.
 - **Windows 10 without Segoe UI Variable.** The toast uses Segoe UI instead. Nothing needs to be done.
 - **Old hooks still firing.** Run `./install.sh` again. It replaces hooks from older versions.
@@ -182,7 +195,15 @@ The daemon writes a heartbeat file every few seconds. A hook that finds a fresh 
 - `src/toast.ps1` — bootstrap that compiles and runs `ToastHost.cs`
 - `scripts/hooks.mjs` — adds and removes the hooks in `settings.json`
 - `install.sh`, `uninstall.sh` — installer and uninstaller
-- `test/` — unit tests for `notify.js` and `hooks.mjs`
+- `test/` — unit tests for `notify.js`, `hooks.mjs` and `uninstall.sh`
+
+Created at run time:
+
+- `~/.claude/ccnotify/config.json` — your config (kept by the uninstaller)
+- `~/.claude/ccnotify/runtime.json` — cached Windows paths (`--reset` forgets them)
+- `~/.claude/ccnotify/sessions/` — start time of each session, removed after 3 days
+- `~/.claude/ccnotify/debug.log`, `debug.log.1` — decision log, rotated at 256 KB
+- `%LOCALAPPDATA%\claude-code-toast\` — queue, one-shot payloads (leftovers older than 10 minutes are removed), compiled DLLs in `bin\`, `daemon.heartbeat` and `error.log`
 
 ## License
 

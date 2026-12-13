@@ -705,9 +705,14 @@ namespace ClaudeToast
             get { return Phase == ToastPhase.Leaving; }
         }
 
+        // A repeat only when it comes from the same session and has the same stickiness: two sessions in one project
+        // with the same prompt keep separate toasts, so dismissing one session never clears the other's.
         public bool Matches(ToastData other)
         {
-            return string.Equals(_data.Title, other.Title, StringComparison.Ordinal)
+            if (other == null) return false;
+            return Sticky == other.Sticky
+                && string.Equals(SessionId, other.SessionId ?? "", StringComparison.Ordinal)
+                && string.Equals(_data.Title, other.Title, StringComparison.Ordinal)
                 && string.Equals(_data.Label, other.Label, StringComparison.Ordinal)
                 && string.Equals(_data.Body, other.Body, StringComparison.Ordinal);
         }
@@ -1498,13 +1503,14 @@ namespace ClaudeToast
 
     internal static class WindowFocus
     {
-        private static readonly Dictionary<uint, string> Names = new Dictionary<uint, string>();
-
         // Walks top-level windows in z-order and focuses the first one owned by a listed process,
         // preferring a window whose title contains the hint.
         public static void FocusApp(string[] processNames, string hint)
         {
             if (processNames == null || processNames.Length == 0) return;
+            // Process names are cached for this walk only: PIDs are reused, so a cache kept by the long-lived daemon
+            // could name the wrong process and would grow without bound.
+            Dictionary<uint, string> names = new Dictionary<uint, string>();
             IntPtr firstMatch = IntPtr.Zero;
             IntPtr hintMatch = IntPtr.Zero;
 
@@ -1515,7 +1521,7 @@ namespace ClaudeToast
                 if (Native.GetWindowTextLength(hwnd) == 0) return true;
                 uint pid;
                 Native.GetWindowThreadProcessId(hwnd, out pid);
-                string name = ProcessNameFor(pid);
+                string name = ProcessNameFor(pid, names);
                 if (name == null || !Contains(processNames, name)) return true;
                 if (firstMatch == IntPtr.Zero) firstMatch = hwnd;
                 if (!string.IsNullOrEmpty(hint) && TitleOf(hwnd).IndexOf(hint, StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1538,10 +1544,10 @@ namespace ClaudeToast
             Native.SetForegroundWindow(target);
         }
 
-        private static string ProcessNameFor(uint pid)
+        private static string ProcessNameFor(uint pid, Dictionary<uint, string> names)
         {
             string name;
-            if (Names.TryGetValue(pid, out name)) return name;
+            if (names.TryGetValue(pid, out name)) return name;
             name = null;
             try
             {
@@ -1555,7 +1561,7 @@ namespace ClaudeToast
             {
                 name = name.Substring(0, name.Length - 4);
             }
-            Names[pid] = name;
+            names[pid] = name;
             return name;
         }
 
@@ -1589,12 +1595,56 @@ namespace ClaudeToast
         // Long-running mode: drains the queue directory and shows toasts until quit, idle timeout or mutex conflict.
         public static int RunDaemon(string root, int idleMinutes)
         {
-            bool created;
-            System.Threading.Mutex mutex = new System.Threading.Mutex(true, DaemonMutexName, out created);
+            System.Threading.Mutex mutex = new System.Threading.Mutex(false, DaemonMutexName);
+            bool created = false;
             try
             {
-                if (!created) return 0;
+                // A daemon that is shutting down (quit or idle) still holds the mutex for a moment: wait a little
+                // instead of giving up and leaving the queued toast for the next hook.
+                try
+                {
+                    created = mutex.WaitOne(3000);
+                }
+                catch (System.Threading.AbandonedMutexException)
+                {
+                    // The previous owner died without releasing it; the mutex now belongs to this thread.
+                    created = true;
+                }
+                if (!created)
+                {
+                    // Another daemon is running. toast.ps1 wrote "starting" before compiling; do not leave it behind,
+                    // or hooks would hold their toasts for 30 s. The running daemon rewrites the heartbeat every few
+                    // seconds anyway, so replacing the marker with plain ticks only says what is already true.
+                    ReplaceStartingHeartbeat(Path.Combine(root, "daemon.heartbeat"));
+                    return 0;
+                }
 
+                return RunOwnedDaemon(root, idleMinutes);
+            }
+            catch (Exception)
+            {
+                // This process owns the mutex, so no other daemon is running: a heartbeat left now (the "starting"
+                // marker or this daemon's own ticks) would be a lie. Remove it before reporting the failure.
+                if (created) TryDelete(Path.Combine(root, "daemon.heartbeat"));
+                throw;
+            }
+            finally
+            {
+                if (created)
+                {
+                    try
+                    {
+                        mutex.ReleaseMutex();
+                    }
+                    catch (Exception) { }
+                }
+                mutex.Close();
+            }
+        }
+
+        private static int RunOwnedDaemon(string root, int idleMinutes)
+        {
+            {
                 Dpi.EnableAwareness();
                 Application.EnableVisualStyles();
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -1656,18 +1706,6 @@ namespace ClaudeToast
                     TryDelete(heartbeat);
                 }
                 return 0;
-            }
-            finally
-            {
-                if (created)
-                {
-                    try
-                    {
-                        mutex.ReleaseMutex();
-                    }
-                    catch (Exception) { }
-                }
-                mutex.Close();
             }
         }
 
@@ -1865,6 +1903,17 @@ namespace ClaudeToast
             try
             {
                 File.WriteAllText(path, DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture), Encoding.ASCII);
+            }
+            catch (Exception) { }
+        }
+
+        private static void ReplaceStartingHeartbeat(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                string content = File.ReadAllText(path, Encoding.ASCII);
+                if (content.StartsWith("starting", StringComparison.Ordinal)) WriteHeartbeat(path);
             }
             catch (Exception) { }
         }
