@@ -2,6 +2,7 @@
 # Removes the claude-code-toast hooks from ~/.claude/settings.json, stops the toast daemon and removes the files
 # the tool created: %LOCALAPPDATA%\claude-code-toast on the Windows side, and runtime.json, sessions/ and the
 # debug logs in ~/.claude/ccnotify. Your config (~/.claude/ccnotify/config.json) is kept.
+# On macOS there is no daemon and no Windows side: --stop and --purge-windows only print a message there.
 # If settings.json cannot be read, the daemon is still stopped but nothing is removed, and the exit code is 1.
 set -euo pipefail
 
@@ -43,18 +44,19 @@ fi
 if [ "$hooks_ok" -ne 1 ]; then
   echo "" >&2
   echo "  Error: could not update $SETTINGS_FILE (see the message above)." >&2
-  echo "  The daemon was asked to stop, but no hooks or files were removed." >&2
+  echo "  The daemon (WSL2/Windows only) was asked to stop, but no hooks or files were removed." >&2
   echo "  Fix the file (a backup may exist at $SETTINGS_FILE.ccnotify.bak) and run ./uninstall.sh again." >&2
   echo "" >&2
   exit 1
 fi
 
 # Windows side: notify.js resolves %LOCALAPPDATA% and only removes a directory named exactly claude-code-toast in it.
+# On macOS there is no Windows side: it prints "nothing to remove" and exits 0.
 if ! "$RT" "$NOTIFY_SCRIPT" --purge-windows; then
   echo "  Warning: %LOCALAPPDATA%\\claude-code-toast was not fully removed. You can delete it by hand."
 fi
 
-# WSL side: only fixed names inside the data directory, never config.json.
+# WSL/macOS side: only fixed names inside the data directory, never config.json.
 if [ -n "${HOME:-}" ] && [ -d "$DATA_DIR" ]; then
   rm -f -- "$DATA_DIR/runtime.json" "$DATA_DIR/debug.log" "$DATA_DIR/debug.log.1" "$DATA_DIR/state.json"
   rm -rf -- "$DATA_DIR/sessions"

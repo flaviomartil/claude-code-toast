@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- macOS support: the same hook handler now renders toasts through the macOS notification center — `terminal-notifier` when it is found on PATH or in the Homebrew directories (`/opt/homebrew/bin`, `/usr/local/bin`, which apps started from the Dock often lack in PATH; it is then run by its absolute path), otherwise the built-in `osascript 'display notification'`. Both renderers get the text as exec arguments only, with no shell involved, and control characters (NUL included) turned into spaces. For `osascript`, quotes and backslashes are escaped so the text can never break out of the AppleScript literal, and the script is always one `-e` argument. For `terminal-notifier`, a title, subtitle or message starting with `-`, `\`, `(`, `{`, `<`, `[` or `"` (after any leading whitespace) gets a leading backslash, so it is never read as an option or a literal; its README documents this escape for a message starting with `-` or `[`, and the other characters are escaped defensively. If `terminal-notifier` fails, the toast is retried once with `osascript`. Config, sessions, timers, filters and markdown cleanup behave the same as on WSL2.
+- Explicit, injectable platform detection (`detectPlatform`: platform, env, `/proc/version` probe; `isWsl` now delegates to it) and `deliverToast`, which hands the toast to the platform renderer with the command execution and the command lookup injectable for the tests. `handleHook` accepts a `sessionsDir` option and `readConfig` a `debugFile` option, so the tests never write to the real HOME.
+- `test/macos.test.js`: platform detection, AppleScript escaping, `terminal-notifier` vs. `osascript` selection and the graceful degradation of the Windows-only features, all with the platform and the command execution mocked — no Mac needed. `npm test` runs it together with the existing suites.
+
+### Changed
+
+- `install.sh` also works on macOS and stays bash 3.2 compatible (no GNU-only flags): it detects Darwin with `uname -s`, skips the `powershell.exe` check there and notes when the built-in `osascript` renderer will be used. `uninstall.sh` only had its comments and messages updated — on macOS `--stop` and `--purge-windows` are no-ops.
+- The Windows-only CLI flags degrade gracefully on macOS: `--stop` prints "no daemon on macOS" and `--purge-windows` prints "nothing to remove", both with exit code 0; `--status` reports the active macOS renderer instead of resolving the Windows runtime; `--test` sends the samples through the native renderer. `--test`, `--status`, `--stop` and `--purge-windows` share one platform check: macOS takes the native branch, and WSL2, Windows and plain Linux keep the original behaviour unchanged.
+- `sound.file` is not converted with `wslpath` on macOS, where it is ignored.
+
+### macOS limitations
+
+- `duration`, stickiness, `position`, `monitor`, `theme`, `themeOverrides`, `opacity`, `maxVisible`, `backdrop`, `clickAction`, `focusProcesses`, `daemon.*` and `sound.file` are Windows-only and ignored; notification style, time on screen and sounds follow System Settings. `sound.enabled` plays the built-in `Glass` sound.
+- There is no daemon, no queue and no auto-clear of answered prompts: macOS keeps notifications in Notification Center until they are closed.
+
 ## 2.0.0
 
 A rewrite of the hook handler and the toast renderer. Re-run `./install.sh` after updating to replace the hooks from 1.x.
