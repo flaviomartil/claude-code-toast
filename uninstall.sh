@@ -1,40 +1,64 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Removes the claude-code-toast hooks from ~/.claude/settings.json, stops the toast daemon and removes the files
+# the tool created: %LOCALAPPDATA%\claude-code-toast on the Windows side, and runtime.json, sessions/ and the
+# debug logs in ~/.claude/ccnotify. Your config (~/.claude/ccnotify/config.json) is kept.
+# If settings.json cannot be read, the daemon is still stopped but nothing is removed, and the exit code is 1.
+set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOTIFY_SCRIPT="$SCRIPT_DIR/src/notify.js"
+HOOKS_SCRIPT="$SCRIPT_DIR/scripts/hooks.mjs"
 SETTINGS_FILE="$HOME/.claude/settings.json"
-BUN="$(which bun 2>/dev/null || echo "")"
+DATA_DIR="$HOME/.claude/ccnotify"
 
-if [ -z "$BUN" ]; then
-  echo "  Error: bun not found."
+# Prefers Bun, falls back to Node.js. Prints the absolute path of the runtime.
+pick_runtime() {
+  local bun_bin node_bin
+  if bun_bin="$(command -v bun 2>/dev/null)" && [ -n "$bun_bin" ]; then
+    echo "$bun_bin"
+    return 0
+  fi
+  if node_bin="$(command -v node 2>/dev/null)" && [ -n "$node_bin" ]; then
+    echo "$node_bin"
+    return 0
+  fi
+  echo "  Error: neither bun nor node was found." >&2
+  return 1
+}
+
+RT="$(pick_runtime)" || exit 1
+
+hooks_ok=1
+if [ -f "$SETTINGS_FILE" ]; then
+  # Run inside `if` so that set -e does not end the script before the daemon is stopped.
+  if ! "$RT" "$HOOKS_SCRIPT" uninstall "$SETTINGS_FILE" "$RT" "$NOTIFY_SCRIPT"; then
+    hooks_ok=0
+  fi
+else
+  echo "  No settings file found. Nothing to remove."
+fi
+
+"$RT" "$NOTIFY_SCRIPT" --stop || true
+
+if [ "$hooks_ok" -ne 1 ]; then
+  echo "" >&2
+  echo "  Error: could not update $SETTINGS_FILE (see the message above)." >&2
+  echo "  The daemon was asked to stop, but no hooks or files were removed." >&2
+  echo "  Fix the file (a backup may exist at $SETTINGS_FILE.ccnotify.bak) and run ./uninstall.sh again." >&2
+  echo "" >&2
   exit 1
 fi
 
-if [ ! -f "$SETTINGS_FILE" ]; then
-  echo "  No settings file found. Nothing to uninstall."
-  exit 0
+# Windows side: notify.js resolves %LOCALAPPDATA% and only removes a directory named exactly claude-code-toast in it.
+if ! "$RT" "$NOTIFY_SCRIPT" --purge-windows; then
+  echo "  Warning: %LOCALAPPDATA%\\claude-code-toast was not fully removed. You can delete it by hand."
 fi
 
-"$BUN" -e "
-const fs = require('fs');
-const cfg = JSON.parse(fs.readFileSync('$SETTINGS_FILE', 'utf8'));
-const hooks = cfg.hooks || {};
-let changed = false;
-for (const ev of Object.keys(hooks)) {
-  const before = hooks[ev].length;
-  hooks[ev] = hooks[ev].filter(e => !e.hooks?.some(h => h.command?.includes('notify.js')));
-  if (hooks[ev].length !== before) changed = true;
-  if (!hooks[ev].length) delete hooks[ev];
-}
-if (changed) {
-  cfg.hooks = hooks;
-  fs.writeFileSync('$SETTINGS_FILE', JSON.stringify(cfg, null, 2));
-  console.log('  Hooks removed.');
-} else {
-  console.log('  No hooks found to remove.');
-}
-"
+# WSL side: only fixed names inside the data directory, never config.json.
+if [ -n "${HOME:-}" ] && [ -d "$DATA_DIR" ]; then
+  rm -f -- "$DATA_DIR/runtime.json" "$DATA_DIR/debug.log" "$DATA_DIR/debug.log.1" "$DATA_DIR/state.json"
+  rm -rf -- "$DATA_DIR/sessions"
+fi
 
 echo ""
 echo "  claude-code-toast uninstalled."
