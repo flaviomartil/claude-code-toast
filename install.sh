@@ -1,85 +1,61 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Installs claude-code-toast v2: runs the config and hook setup, then sends a test toast.
+# Safe to re-run: it also upgrades hooks written by older versions.
+set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOTIFY_SCRIPT="$SCRIPT_DIR/src/notify.js"
-CONFIG_DIR="$HOME/.claude/ccnotify"
-CONFIG_FILE="$CONFIG_DIR/config.json"
+HOOKS_SCRIPT="$SCRIPT_DIR/scripts/hooks.mjs"
 SETTINGS_FILE="$HOME/.claude/settings.json"
-BUN="$(which bun 2>/dev/null || echo "")"
+WIN_POWERSHELL="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
-if [ -z "$BUN" ]; then
-  echo "  Error: bun is required. Install it: https://bun.sh"
-  exit 1
-fi
-
-if ! command -v powershell.exe &>/dev/null; then
-  echo "  Error: powershell.exe not found. This tool requires WSL2 on Windows."
-  exit 1
-fi
-
-mkdir -p "$CONFIG_DIR"
-mkdir -p "$(dirname "$SETTINGS_FILE")"
-
-if [ ! -f "$CONFIG_FILE" ]; then
-  cat > "$CONFIG_FILE" << 'CONF'
-{
-  "duration": 6,
-  "position": "bottom-right",
-  "minElapsed": 5,
-  "theme": "claude",
-  "opacity": 0.92,
-  "sound": {
-    "enabled": true,
-    "file": null
-  }
+# Prefers Bun, falls back to Node.js 18 or newer. Prints the absolute path of the runtime.
+pick_runtime() {
+  local bun_bin node_bin major
+  if bun_bin="$(command -v bun 2>/dev/null)" && [ -n "$bun_bin" ]; then
+    echo "$bun_bin"
+    return 0
+  fi
+  if node_bin="$(command -v node 2>/dev/null)" && [ -n "$node_bin" ]; then
+    major="$("$node_bin" -p 'process.versions.node.split(".")[0]')"
+    if [ "$major" -ge 18 ]; then
+      echo "$node_bin"
+      return 0
+    fi
+    echo "  Error: Node.js $major found. claude-code-toast needs Node 18 or newer (or install Bun)." >&2
+    return 1
+  fi
+  echo "  Error: neither bun nor node was found. Install Bun (https://bun.sh) or Node.js 18+." >&2
+  return 1
 }
-CONF
-  echo "  Created default config at $CONFIG_FILE"
-fi
 
-if [ ! -f "$SETTINGS_FILE" ]; then
-  echo '{}' > "$SETTINGS_FILE"
-fi
+RT="$(pick_runtime)" || exit 1
 
-HOOK_CMD="$BUN $NOTIFY_SCRIPT"
-
-RESULT=$("$BUN" -e "
-const fs = require('fs');
-const cfg = JSON.parse(fs.readFileSync('$SETTINGS_FILE', 'utf8'));
-const hooks = cfg.hooks || {};
-const cmd = '$HOOK_CMD';
-const entry = { matcher: '', hooks: [{ type: 'command', command: cmd }] };
-const events = ['Stop', 'Notification', 'UserPromptSubmit'];
-const added = [];
-for (const ev of events) {
-  const list = hooks[ev] || [];
-  const has = list.some(e => e.hooks?.some(h => h.command?.includes('notify.js')));
-  if (!has) {
-    list.push(entry);
-    hooks[ev] = list;
-    added.push(ev);
-  }
-}
-if (added.length) {
-  cfg.hooks = hooks;
-  fs.writeFileSync('$SETTINGS_FILE', JSON.stringify(cfg, null, 2));
-}
-console.log(added.join(' ') || 'none');
-")
-
-echo ""
-if [ "$RESULT" = "none" ]; then
-  echo "  All hooks already configured."
+if grep -qi microsoft /proc/version 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+  IS_WSL=1
 else
-  echo "  Hooks added: $RESULT"
+  IS_WSL=0
+  echo "  Warning: this does not look like WSL2. Toasts are shown through Windows interop, which only WSL provides."
 fi
-echo "  Config: $CONFIG_FILE"
-echo "  Settings: $SETTINGS_FILE"
-echo ""
 
-echo "  Testing notification..."
-"$BUN" "$NOTIFY_SCRIPT" --test
+if ! command -v powershell.exe >/dev/null 2>&1 && [ ! -x "$WIN_POWERSHELL" ]; then
+  echo "  Error: powershell.exe not found. Run this inside WSL2 on Windows with Windows interop enabled."
+  exit 1
+fi
+
+echo "  Runtime: $RT (WSL: $IS_WSL)"
+"$RT" "$NOTIFY_SCRIPT" --init-config
+
+mkdir -p "$(dirname "$SETTINGS_FILE")"
+"$RT" "$HOOKS_SCRIPT" install "$SETTINGS_FILE" "$RT" "$NOTIFY_SCRIPT"
+
+echo "  Sending a test toast..."
+if "$RT" "$NOTIFY_SCRIPT" --test; then
+  :
+else
+  echo "  Warning: the test toast failed. Run '$RT $NOTIFY_SCRIPT --status' to see why."
+fi
+
 echo ""
 echo "  Restart Claude Code to activate."
 echo ""
