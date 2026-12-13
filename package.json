@@ -7,6 +7,6 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/notify.test.js test/hooks.test.js"
+    "test": "node --test test/notify.test.js test/hooks.test.js test/macos.test.js"
   }
 }

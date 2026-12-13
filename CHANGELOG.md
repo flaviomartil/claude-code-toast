@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- macOS support: the same hook handler now renders toasts through the macOS notification center — `terminal-notifier` when it is on PATH, otherwise the built-in `osascript 'display notification'`. Quotes, backslashes and control characters in the message are escaped so the payload can never break out of the AppleScript literal, and the script is always one `-e` argument with no shell involved. Config, sessions, timers, filters and markdown cleanup behave the same as on WSL2.
+- Explicit, injectable platform detection (`detectPlatform`: platform, env, `/proc/version` probe) and `deliverToast`, which hands the toast to the platform renderer with the command execution and the PATH lookup injectable for the tests.
+- `test/macos.test.js`: platform detection, AppleScript escaping, `terminal-notifier` vs. `osascript` selection and the graceful degradation of the Windows-only features, all with the platform and the command execution mocked — no Mac needed. `npm test` runs it together with the existing suites.
+
+### Changed
+
+- `install.sh` also works on macOS and stays bash 3.2 compatible (no GNU-only flags): it detects Darwin with `uname -s`, skips the `powershell.exe` check there and notes when the built-in `osascript` renderer will be used. `uninstall.sh` needed no changes — `--stop` and `--purge-windows` are no-ops off Windows.
+- The Windows-only CLI flags degrade gracefully off WSL2/Windows: `--stop` prints "no daemon on macOS" and `--purge-windows` prints "nothing to remove", both with exit code 0; `--status` reports the active macOS renderer instead of resolving the Windows runtime.
+
+### macOS limitations
+
+- `duration`, stickiness, `position`, `monitor`, `theme`, `themeOverrides`, `opacity`, `maxVisible`, `backdrop`, `clickAction`, `focusProcesses`, `daemon.*` and `sound.file` are Windows-only and ignored; notification style, time on screen and sounds follow System Settings. `sound.enabled` plays the built-in `Glass` sound.
+- There is no daemon, no queue and no auto-clear of answered prompts: macOS keeps notifications in Notification Center until they are closed.
+
 ## 2.0.0
 
 A rewrite of the hook handler and the toast renderer. Re-run `./install.sh` after updating to replace the hooks from 1.x.
